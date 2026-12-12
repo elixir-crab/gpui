@@ -569,14 +569,6 @@ pub(crate) struct ContainerMotion {
     from_y: f64,
 }
 
-impl<E: gpui::IntoElement + 'static> gpui::IntoElement for MotionElement<E> {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl<E: gpui::IntoElement + 'static> gpui::Element for MotionElement<E> {
     type RequestLayoutState = <gpui::AnimationElement<E> as gpui::Element>::RequestLayoutState;
     type PrepaintState = <gpui::AnimationElement<E> as gpui::Element>::PrepaintState;

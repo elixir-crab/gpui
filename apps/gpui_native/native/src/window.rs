@@ -13,6 +13,23 @@ pub(crate) struct CommandBinding {
     shortcut: gpui::KeybindingKeystroke,
 }
 
+/// The operating system whose shortcut conventions `secondary-` follows. The NIF
+/// only runs native hosts, so the build target decides it.
+#[cfg(feature = "real-gpui")]
+fn host_os() -> gpui::OperatingSystem {
+    if cfg!(target_os = "macos") {
+        gpui::OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        gpui::OperatingSystem::Windows
+    } else if cfg!(target_os = "linux") {
+        gpui::OperatingSystem::Linux
+    } else if cfg!(target_os = "freebsd") {
+        gpui::OperatingSystem::FreeBsd
+    } else {
+        gpui::OperatingSystem::Unknown
+    }
+}
+
 #[cfg(feature = "real-gpui")]
 impl CommandBinding {
     pub(crate) fn new(id: String, shortcut: String) -> Result<Self, &'static str> {
@@ -25,7 +42,8 @@ impl CommandBinding {
             .map(|part| if part == "primary" { "secondary" } else { part })
             .collect::<Vec<_>>()
             .join("-");
-        let shortcut = gpui::Keystroke::parse(&shortcut).map_err(|_error| "invalid_command")?;
+        let shortcut = gpui::Keystroke::parse_with_os(&shortcut, host_os())
+            .map_err(|_error| "invalid_command")?;
         if !(shortcut.modifiers.platform || shortcut.modifiers.control || shortcut.modifiers.alt) {
             return Err("invalid_command");
         }
@@ -56,7 +74,8 @@ mod command_tests {
     fn primary_shortcuts_use_gpui_platform_matching() {
         let command = CommandBinding::new("refresh".to_string(), "primary-r".to_string())
             .expect("valid command");
-        let matching = zed_gpui::Keystroke::parse("secondary-r").expect("valid keystroke");
+        let matching = zed_gpui::Keystroke::parse_with_os("secondary-r", super::host_os())
+            .expect("valid keystroke");
         let unmodified = zed_gpui::Keystroke::parse("r").expect("valid keystroke");
 
         assert!(command.matches(&matching));
@@ -121,8 +140,6 @@ pub(crate) struct ElixirRoot {
     blur_window: bool,
     observe_commands: bool,
     #[cfg(feature = "components")]
-    render_dialog_layer: bool,
-    #[cfg(feature = "components")]
     dialog_focus: Option<gpui::FocusHandle>,
     #[cfg(feature = "components")]
     dialog_key_handler: Option<DialogKeyHandler>,
@@ -150,8 +167,6 @@ impl ElixirRoot {
             blur_window,
             observe_commands: true,
             #[cfg(feature = "components")]
-            render_dialog_layer: true,
-            #[cfg(feature = "components")]
             dialog_focus: None,
             #[cfg(feature = "components")]
             dialog_key_handler: None,
@@ -167,7 +182,6 @@ impl ElixirRoot {
         key_handler: DialogKeyHandler,
     ) -> Self {
         let mut root = Self::new(window_state, runtime, window_id, false, false);
-        root.render_dialog_layer = false;
         root.observe_commands = false;
         root.dialog_focus = Some(focus);
         root.dialog_key_handler = Some(key_handler);
@@ -291,17 +305,6 @@ impl gpui::Render for ElixirRoot {
             input_values.retain(|input_id, _value| {
                 !input_id.starts_with(&input_prefix) || active_input_ids.contains(input_id)
             });
-        }
-
-        #[cfg(feature = "components")]
-        if self.render_dialog_layer {
-            use gpui::{IntoElement, ParentElement};
-
-            let element = gpui::div()
-                .child(element)
-                .children(gpui_component::Root::render_dialog_layer(_window, cx))
-                .into_any_element();
-            return acknowledge_frame(element, self.window_state.clone());
         }
 
         #[cfg(feature = "components")]
@@ -493,6 +496,18 @@ struct ManagedWindow {
     runtime: SharedRuntime,
 }
 
+/// A window GPUI opens on its next tick. The command loop awaits it before the
+/// next command, so later commands for the window find it registered.
+#[cfg(feature = "real-gpui")]
+struct PendingOpen {
+    key: WindowKey,
+    task: gpui::Task<gpui::Result<gpui::WindowHandle<NativeWindowRoot>>>,
+    view: gpui::Entity<ElixirRoot>,
+    state: SharedWindow,
+    runtime: SharedRuntime,
+    reply: WindowCommandReply,
+}
+
 #[cfg(feature = "real-gpui")]
 type WindowKey = (u64, u64);
 
@@ -507,7 +522,7 @@ pub(crate) fn run_gpui(
     let application = gpui_platform::application().with_quit_mode(gpui::QuitMode::Explicit);
 
     #[cfg(feature = "components")]
-    let application = application.with_assets(gpui_component_assets::Assets);
+    let application = application.with_assets(gpui_kit_assets::Assets);
 
     application.run(move |cx: &mut App| {
         #[cfg(feature = "components")]
@@ -525,7 +540,23 @@ pub(crate) fn run_gpui(
             let mut identity: Option<(String, String)> = None;
 
             while let Some(command) = commands.next().await {
-                cx.update(|cx| handle_window_command(command, &mut windows, &mut identity, cx));
+                let pending =
+                    cx.update(|cx| handle_window_command(command, &mut windows, &mut identity, cx));
+
+                if let Some(pending) = pending {
+                    let result = pending.task.await.map(|handle| {
+                        windows.insert(
+                            pending.key,
+                            ManagedWindow {
+                                handle,
+                                view: pending.view,
+                                state: pending.state,
+                                runtime: pending.runtime,
+                            },
+                        );
+                    });
+                    send_reply(pending.reply, result.map_err(|error| error.to_string()));
+                }
             }
         })
         .detach();
@@ -541,7 +572,9 @@ fn handle_window_command(
     windows: &mut HashMap<WindowKey, ManagedWindow>,
     identity: &mut Option<(String, String)>,
     cx: &mut gpui::App,
-) {
+) -> Option<PendingOpen> {
+    let mut pending = None;
+
     match command {
         WindowCommand::Open {
             runtime_id,
@@ -564,7 +597,7 @@ fn handle_window_command(
                 let _ = close_managed_window(window, cx);
             }
 
-            let result = open_gpui_window(
+            let (task, view) = open_gpui_window(
                 WindowOpenConfig {
                     title,
                     window_id,
@@ -580,19 +613,16 @@ fn handle_window_command(
                 window_state.clone(),
                 runtime.clone(),
                 cx,
-            )
-            .map(|(handle, view)| {
-                windows.insert(
-                    key,
-                    ManagedWindow {
-                        handle,
-                        view,
-                        state: window_state,
-                        runtime,
-                    },
-                );
+            );
+
+            pending = Some(PendingOpen {
+                key,
+                task,
+                view,
+                state: window_state,
+                runtime,
+                reply,
             });
-            send_reply(reply, result);
         }
         WindowCommand::Update {
             runtime_id,
@@ -669,6 +699,8 @@ fn handle_window_command(
             handle_platform_window_closed(windows, platform_id);
         }
     }
+
+    pending
 }
 
 #[cfg(feature = "components")]
@@ -864,13 +896,10 @@ fn open_gpui_window(
     window_state: SharedWindow,
     runtime: SharedRuntime,
     cx: &mut gpui::App,
-) -> Result<
-    (
-        gpui::WindowHandle<NativeWindowRoot>,
-        gpui::Entity<ElixirRoot>,
-    ),
-    String,
-> {
+) -> (
+    gpui::Task<gpui::Result<gpui::WindowHandle<NativeWindowRoot>>>,
+    gpui::Entity<ElixirRoot>,
+) {
     use gpui::{
         px, size, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowDecorations,
         WindowOptions,
@@ -907,32 +936,30 @@ fn open_gpui_window(
     let view = cx.new(|_cx| ElixirRoot::new(window_state, runtime.clone(), window_id, focus, blur));
     let view_for_root = view.clone();
 
-    let handle = cx
-        .open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                is_resizable: resizable,
-                window_min_size,
-                titlebar,
-                app_owns_titlebar_drag: content_chrome,
-                window_decorations,
-                ..Default::default()
-            },
-            |native_window, cx| {
-                native_window.set_window_title(&title);
-                if close_request {
-                    let runtime = runtime.clone();
-                    native_window.on_window_should_close(cx, move |_window, _cx| {
-                        let _ = push_event(&runtime, NativeEvent::WindowCloseRequest { window_id });
-                        false
-                    });
-                }
-                native_window_root(view_for_root.clone(), native_window, cx)
-            },
-        )
-        .map_err(|error| error.to_string())?;
+    let task = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            is_resizable: resizable,
+            window_min_size,
+            titlebar,
+            app_owns_titlebar_drag: content_chrome,
+            window_decorations,
+            ..Default::default()
+        },
+        move |native_window, cx| {
+            native_window.set_window_title(&title);
+            if close_request {
+                let runtime = runtime.clone();
+                native_window.on_window_should_close(cx, move |_window, _cx| {
+                    let _ = push_event(&runtime, NativeEvent::WindowCloseRequest { window_id });
+                    false
+                });
+            }
+            native_window_root(view_for_root.clone(), native_window, cx)
+        },
+    );
 
-    Ok((handle, view))
+    (task, view)
 }
 
 #[cfg(feature = "components")]
