@@ -20,6 +20,10 @@ gpui-component-host = ["components"]
 native-test = ["gpui-component-host", "zed_gpui/test-support"]
 
 [dependencies]
+# Sibling crates of the gpui, gpui_components and gpui_native Mix apps. The
+# relative path resolves in this umbrella (apps/<app>/native) and in a consumer
+# that builds the Hex packages from source (deps/<app>/native), because Mix puts
+# each app in a directory named after it in both layouts.
 gpui_core = { path = "../../gpui/native" }
 gpui_components = { path = "../../gpui_components/native", optional = true }
 rustler = "0.38.0"
