@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- Applications in a git repository use the precompiled NIF again. A `.git`
+  directory anywhere above the package made it build from source, so the Hex
+  package compiled from scratch in almost every project (#17).
+
 ### Compatibility
 
 - Documented that native Windows windows require an interactive desktop session;
