@@ -130,15 +130,6 @@ impl RichTextElement {
 }
 
 #[cfg(feature = "components")]
-impl gpui::IntoElement for RichTextElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-#[cfg(feature = "components")]
 impl gpui::Element for RichTextElement {
     type RequestLayoutState = ();
     type PrepaintState = gpui::Hitbox;
@@ -407,7 +398,7 @@ pub(crate) fn render(
         })
         .on_key_down(move |event, window, cx| {
             let key = event.keystroke.key.as_str();
-            if key == "a" && event.keystroke.modifiers.secondary() {
+            if key == "a" && event.keystroke.modifiers.secondary(cx) {
                 if let Ok(mut selection) = selection_for_keyboard.lock() {
                     selection.anchor = 0;
                     selection.head = keyboard_text_len;
@@ -441,7 +432,7 @@ pub(crate) fn render(
                 }
                 window.refresh();
                 cx.stop_propagation();
-            } else if key == "c" && event.keystroke.modifiers.secondary() {
+            } else if key == "c" && event.keystroke.modifiers.secondary(cx) {
                 if let Some(text) = copy_element.selected_text() {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                     cx.stop_propagation();

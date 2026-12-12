@@ -361,7 +361,7 @@ fn handle_non_stop_command(session: &mut TestSession, command: TestCommand) {
             reply,
         } => {
             let result = target_bounds(&mut session.context, element_id).map(|bounds| {
-                session.context.simulate_event(gpui::ScrollWheelEvent {
+                session.context.simulate_event(gpui::ScrollEvent {
                     position: bounds.center(),
                     delta: gpui::ScrollDelta::Pixels(gpui::point(
                         gpui::px(delta_x),
@@ -369,6 +369,7 @@ fn handle_non_stop_command(session: &mut TestSession, command: TestCommand) {
                     )),
                     modifiers: gpui::Modifiers::default(),
                     touch_phase: gpui::TouchPhase::Moved,
+                    source: gpui::ScrollSource::Pointer,
                 });
                 session.context.run_until_parked();
             });

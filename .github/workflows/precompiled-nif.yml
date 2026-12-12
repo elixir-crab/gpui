@@ -50,7 +50,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           target: ${{ matrix.target }}
 
@@ -163,7 +163,7 @@ jobs:
           elixir-version: "1.20.2"
           restore-plt-cache: "false"
 
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Install native dependencies
         run: >-

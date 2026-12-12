@@ -533,14 +533,6 @@ struct NativeTextInputPrepaintState {
     selection: Option<PaintQuad>,
 }
 
-impl IntoElement for NativeTextInputElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for NativeTextInputElement {
     type RequestLayoutState = ();
     type PrepaintState = NativeTextInputPrepaintState;

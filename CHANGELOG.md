@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed
+
+- Build against the crates.io releases of GPUI (`gpui-pre` 0.3.16) and
+  `gpui-component` 0.13.0 instead of a pinned Zed git revision. Source builds
+  no longer fetch the Zed repository and now need Rust 1.100 or newer.
+
 ## 0.2.0 - 2026-09-08
 
 ### Breaking changes

@@ -14,27 +14,31 @@ default = ["gpui-component-host"]
 nif_version_2_15 = ["rustler/nif_version_2_15"]
 real-gpui = ["dep:zed_gpui", "gpui_core/native-render", "dep:gpui_platform", "dep:futures", "dep:unicode-segmentation"]
 desktop = ["real-gpui", "gpui_platform/font-kit", "gpui_platform/wayland", "gpui_platform/x11"]
-components = ["desktop", "dep:gpui-component", "dep:gpui-component-assets", "dep:gpui_components", "gpui_components/native-render"]
+components = ["desktop", "dep:gpui-component", "dep:gpui-kit-assets", "dep:gpui_components", "gpui_components/native-render"]
 vanilla-host = ["desktop"]
 gpui-component-host = ["components"]
 native-test = ["gpui-component-host", "zed_gpui/test-support"]
 
 [dependencies]
+# Sibling crates of the gpui, gpui_components and gpui_native Mix apps. The
+# relative path resolves in this umbrella (apps/<app>/native) and in a consumer
+# that builds the Hex packages from source (deps/<app>/native), because Mix puts
+# each app in a directory named after it in both layouts.
 gpui_core = { path = "../../gpui/native" }
 gpui_components = { path = "../../gpui_components/native", optional = true }
 rustler = "0.38.0"
-# gpui-component uses the unqualified Zed source. Keep these source IDs identical
-# and pin the shared revision through Cargo.lock so all GPUI types are unified.
-zed_gpui = { git = "https://github.com/zed-industries/zed", package = "gpui", optional = true }
-gpui_platform = { git = "https://github.com/zed-industries/zed", package = "gpui_platform", optional = true, features = ["runtime_shaders"] }
-gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "5c5eb1db04dc1146bdec903a8ac74407bd6c2098", optional = true }
-gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", rev = "5c5eb1db04dc1146bdec903a8ac74407bd6c2098", optional = true }
+# GPUI comes from the gpui-pre crates, the snapshot of Zed's GPUI that
+# gpui-component 0.13 is built on. Pin both exactly so all GPUI types are unified.
+zed_gpui = { package = "gpui-pre", version = "=0.3.16", optional = true }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", optional = true, features = ["runtime_shaders"] }
+gpui-component = { version = "=0.13.0", optional = true }
+gpui-kit-assets = { version = "=0.13.0", optional = true }
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 futures = { version = "0.3", optional = true }
 unicode-segmentation = { version = "1.12", optional = true }
 
 [dev-dependencies]
-zed_gpui = { git = "https://github.com/zed-industries/zed", package = "gpui", features = ["test-support"] }
+zed_gpui = { package = "gpui-pre", version = "=0.3.16", features = ["test-support"] }
 smallvec = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -45,6 +49,3 @@ libc = "0.2"
 # it is compiled from source beside its gpui and gpui_components dependencies.
 [patch.crates-io]
 async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d" }
-
-[patch."https://github.com/zed-industries/zed"]
-ztracing = { path = "compat/ztracing" }

@@ -14,6 +14,10 @@ name = "gpui_components"
 crate-type = ["rlib"]
 
 [dependencies]
+# Sibling crates of the gpui, gpui_components and gpui_native Mix apps. The
+# relative path resolves in this umbrella (apps/<app>/native) and in a consumer
+# that builds the Hex packages from source (deps/<app>/native), because Mix puts
+# each app in a directory named after it in both layouts.
 gpui_core = { path = "../../gpui/native" }
-gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "5c5eb1db04dc1146bdec903a8ac74407bd6c2098", optional = true }
-zed_gpui = { git = "https://github.com/zed-industries/zed", package = "gpui", optional = true }
+gpui-component = { version = "=0.13.0", optional = true }
+zed_gpui = { package = "gpui-pre", version = "=0.3.16", optional = true }
