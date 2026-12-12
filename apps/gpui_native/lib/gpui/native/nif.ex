@@ -20,17 +20,7 @@ defmodule GPUI.Native.NIF do
 
     precompiled_target? = GPUI.Native.Target.precompiled?(system_architecture)
 
-    source_checkout? =
-      project_root
-      |> Stream.unfold(fn
-        nil ->
-          nil
-
-        path ->
-          parent = Path.dirname(path)
-          {path, if(parent == path, do: nil, else: parent)}
-      end)
-      |> Enum.any?(&File.exists?(Path.join(&1, ".git")))
+    source_checkout? = GPUI.Native.Source.checkout?(project_root)
 
     release_metadata? = Mix.env() == :release and source_checkout?
 
