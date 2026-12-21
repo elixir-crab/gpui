@@ -97,8 +97,8 @@ defmodule GPUI.Dev.LongNamesTest do
     Add-Type -TypeDefinition @'
     public class SlowTaskKill {
       public static void Main(string[] args) {
-        System.IO.File.WriteAllText(System.Environment.GetEnvironmentVariable("GPUI_TARGET_PID"), args[args.Length - 1]);
-        System.IO.File.WriteAllText(System.Environment.GetEnvironmentVariable("GPUI_KILLER_PID"), System.Diagnostics.Process.GetCurrentProcess().Id.ToString());
+        System.IO.File.WriteAllText(@"#{target_pid_file}", args[args.Length - 1]);
+        System.IO.File.WriteAllText(@"#{killer_pid_file}", System.Diagnostics.Process.GetCurrentProcess().Id.ToString());
         System.Threading.Thread.Sleep(30000);
       }
     }
@@ -132,7 +132,7 @@ defmodule GPUI.Dev.LongNamesTest do
 
     assert PowerShell.run(
              "Start-Sleep -Seconds 30",
-             [{"GPUI_TARGET_PID", target_pid_file}, {"GPUI_KILLER_PID", killer_pid_file}],
+             [],
              300
            ) == :error
 
