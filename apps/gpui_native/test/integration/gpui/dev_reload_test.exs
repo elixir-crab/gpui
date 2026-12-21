@@ -1,6 +1,34 @@
 defmodule GPUI.Dev.ReloadTest do
   use ExUnit.Case, async: false
 
+  # A directory whose name doesn't fit 8.3, and its short name (`GPUI-D~1`) where the
+  # volume keeps them: Windows, whose system drive does by default. nil elsewhere, or when
+  # PowerShell can't tell.
+  @long_dir Path.join(System.tmp_dir!(), "gpui-dev-reload-long-directory")
+  @short_name_script """
+  $ErrorActionPreference = 'Stop'
+  try {
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    (New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:GPUI_TEST_DIR).ShortPath
+  } catch { exit 1 }
+  """
+  @short_dir (with {:win32, _} <- :os.type(),
+                   :ok <- File.mkdir_p(@long_dir),
+                   {:ok, output} <-
+                     GPUI.Dev.PowerShell.run(
+                       @short_name_script,
+                       [{"GPUI_TEST_DIR", @long_dir}],
+                       10_000
+                     ),
+                   short when short != "" <-
+                     output |> String.trim_leading("\uFEFF") |> String.trim(),
+                   short = Path.expand(short),
+                   true <- short != Path.expand(@long_dir) do
+                short
+              else
+                _no_short_name -> nil
+              end)
+
   defmodule ReloadApp do
     use GPUI.Application
 
@@ -18,7 +46,18 @@ defmodule GPUI.Dev.ReloadTest do
   end
 
   test "reloads a changed source file and preserves window assigns" do
-    path = temporary_source_path()
+    assert_reloads(temporary_source_path())
+  end
+
+  @tag skip: is_nil(@short_dir) && "needs 8.3 short names (Windows, on a volume keeping them)"
+  test "reloads a file named through a directory's 8.3 short name" do
+    # File events name the directory by its long name.
+    assert_reloads(
+      Path.join(@short_dir, "gpui-dev-reload-#{System.unique_integer([:positive])}.exs")
+    )
+  end
+
+  defp assert_reloads(path) do
     module = Module.concat(__MODULE__, "Reloaded#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm(path) end)
 

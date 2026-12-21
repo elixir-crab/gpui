@@ -109,7 +109,7 @@ defmodule GPUI.Dev.Reload do
   end
 
   defp normalize_files(files) when is_list(files) and files != [] do
-    files = files |> Enum.map(&canonical_path/1) |> Enum.uniq()
+    files = files |> Enum.map(&canonical_path/1) |> long_paths() |> Enum.uniq()
 
     case Enum.reject(files, &File.regular?/1) do
       [] -> {:ok, files}
@@ -142,6 +142,75 @@ defmodule GPUI.Dev.Reload do
 
   defp resolve_link_target(target, current) do
     if Path.type(target) == :absolute, do: target, else: Path.expand(target, current)
+  end
+
+  # Windows also names a file or directory whose name doesn't fit 8.3 by a short name
+  # (C:/Users/RUNNER~1 for runneradmin; TEMP has it for long user names), but file events
+  # name it by its long one: watched files are kept by their long names. Erlang exposes no
+  # call for it; one PowerShell run (Get-Item) resolves every path that has a short name,
+  # read from a UTF-8 file, one line each (empty for one it can't). Any other failure, or
+  # no answer within @long_name_timeout ms, keeps the paths as given.
+  @long_name_timeout 10_000
+  @long_name_script """
+  $ErrorActionPreference = 'Stop'
+  try {
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    $paths = Get-Content -LiteralPath $env:GPUI_RELOAD_PATHS_FILE -Encoding UTF8
+  } catch { exit 1 }
+  foreach ($path in $paths) {
+    try { (Get-Item -LiteralPath $path -Force).FullName } catch { '' }
+  }
+  """
+
+  defp long_paths(paths) do
+    short = paths |> Enum.filter(&String.contains?(&1, "~")) |> Enum.uniq()
+
+    long =
+      if match?({:win32, _}, :os.type()) and short != [],
+        do: resolve_long_names(short),
+        else: %{}
+
+    Enum.map(paths, &Map.get(long, &1, &1))
+  end
+
+  defp resolve_long_names(paths) do
+    file =
+      Path.join(
+        System.tmp_dir!(),
+        "gpui-reload-paths-#{System.pid()}-#{System.unique_integer([:positive])}"
+      )
+
+    try do
+      with :ok <- File.write(file, Enum.join(paths, "\n")),
+           {:ok, output} <-
+             GPUI.Dev.PowerShell.run(
+               @long_name_script,
+               [{"GPUI_RELOAD_PATHS_FILE", file}],
+               @long_name_timeout
+             ) do
+        long_names(paths, output)
+      else
+        _failed -> %{}
+      end
+    after
+      File.rm(file)
+    end
+  end
+
+  # The long name of each of `paths` that the lookup's `output` (one line per path, in
+  # order; empty when there is none) gives one.
+  @doc false
+  @spec long_names([Path.t()], String.t()) :: %{Path.t() => Path.t()}
+  def long_names(paths, output) do
+    lines =
+      output
+      |> String.trim_leading("\uFEFF")
+      |> String.split(~r/\r?\n/)
+
+    for {path, long} <- Enum.zip(paths, lines),
+        long != "",
+        into: %{},
+        do: {path, Path.expand(long)}
   end
 
   defp reload_event?(events), do: Enum.any?(events, &(&1 in [:closed, :modified, :renamed]))
