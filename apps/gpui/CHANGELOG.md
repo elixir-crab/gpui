@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- Own the `GPUI.Tailwind` class-normalization ETS cache in a dedicated
+  unlinked hibernated process so exiting short-lived callers cannot destroy the
+  table for concurrent renders or tests.
+
 ## 0.2.0-rc.1 - 2026-09-02
 
 ### Breaking changes
