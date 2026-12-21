@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed
+
+- Install source-built NIF variants via a uniquely named sibling staging file
+  and rename so rebuilding does not overwrite an already-mapped library in place
+  on Unix.
+- Install source-built NIF variants into Mix's copied `_build` `priv/native`
+  directory when `priv` is a physical copy rather than a symlink (such as on
+  Windows without Developer Mode).
+
 ### Compatibility
 
 - Documented that native Windows windows require an interactive desktop session;
