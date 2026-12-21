@@ -72,11 +72,10 @@ defmodule GPUI.Dev.LongNamesTest do
     assert PowerShell.run(script, [{"GPUI_PID_FILE", pid_file}], 5_000) == :error
     assert System.monotonic_time(:millisecond) - started < 7_000
 
-    os_pids = pid_file |> File.read!() |> String.split()
-    assert length(os_pids) == 2
+    assert [parent_pid, child_pid] = pid_file |> File.read!() |> String.split()
     {tasks, 0} = System.cmd("tasklist", ["/FO", "CSV", "/NH"])
 
-    for os_pid <- os_pids do
+    for os_pid <- [parent_pid, child_pid] do
       refute tasks =~ ~s("#{os_pid}")
     end
   end
