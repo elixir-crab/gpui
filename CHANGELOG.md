@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- Standalone `mix rust.fmt`, `rust.check`, `rust.clippy`,
+  `rust.headless.clippy`, `rust.core.clippy`, and `rust.test` compile their
+  maintainer modules before invoking them and default to the test environment,
+  avoiding undefined-module failures and redundant development NIF builds.
+
 ## 0.2.0 - 2026-09-08
 
 ### Breaking changes
