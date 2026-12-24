@@ -7,6 +7,12 @@
 - Build against the crates.io releases of GPUI (`gpui-pre` 0.3.16) and
   `gpui-component` 0.13.0 instead of a pinned Zed git revision. Source builds
   no longer fetch the Zed repository and now need Rust 1.100 or newer.
+### Fixed
+
+- Standalone `mix rust.fmt`, `rust.check`, `rust.clippy`,
+  `rust.headless.clippy`, `rust.core.clippy`, and `rust.test` compile their
+  maintainer modules before invoking them and default to the test environment,
+  avoiding undefined-module failures and redundant development NIF builds.
 
 ## 0.2.0 - 2026-09-08
 
