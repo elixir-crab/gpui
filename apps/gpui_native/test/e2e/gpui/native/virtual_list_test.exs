@@ -203,6 +203,78 @@ defmodule GPUI.Native.VirtualListE2ETest do
     end
   end
 
+  defmodule NotesView do
+    use GPUI.View
+
+    alias GPUI.UI
+
+    @impl GPUI.View
+    def render(assigns) do
+      ~GPUI"""
+      <div class="flex flex-col w-[360px] h-[240px] p-4 gap-4 bg-slate-900 text-white">
+        <UI.virtual_list id="notes" label="Notes" item_height={40} class="h-[80px]">
+          <UI.virtual_list_item id="first"><text>First</text></UI.virtual_list_item>
+        </UI.virtual_list>
+        <UI.virtual_list id="notes-archive" label="Archive" item_height={40} class="h-[80px]">
+          <UI.virtual_list_item id="old">
+            <text_input
+              id="archive-note"
+              class="w-[300px] h-[36px]"
+              value=""
+              focus_request={1}
+              phx-change="typed"
+              phx-focus="focused"
+            />
+          </UI.virtual_list_item>
+        </UI.virtual_list>
+      </div>
+      """
+    end
+
+    @impl GPUI.View
+    def handle_event("typed", %{value: value}, assigns), do: {:noreply, %{assigns | draft: value}}
+    def handle_event("focused", _params, assigns), do: {:noreply, %{assigns | focused: true}}
+  end
+
+  defmodule NotesApp do
+    use GPUI.Application
+
+    @impl GPUI.Application
+    def mount(%{title: title}) do
+      {:ok,
+       [
+         window title do
+           size(360, 240)
+           root(NotesView, draft: "", focused: false)
+         end
+       ]}
+    end
+  end
+
+  test "typing in a list row survives another list whose id starts the same", %{
+    desktop: desktop
+  } do
+    title = "GPUI Similar List Ids E2E #{System.unique_integer([:positive])}"
+    runtime = start_runtime!(desktop, app: NotesApp, args: %{title: title})
+    window = Desktop.window!(desktop, title)
+    Desktop.await_frame!(desktop, runtime, 1, window)
+
+    assert_receive {:gpui, ^runtime,
+                    %GPUI.Runtime.Update{
+                      snapshot: %{windows: [%{root: %{assigns: %{focused: true}}}]}
+                    }},
+                   3_000
+
+    # The view doesn't write the text back to `value`, so nothing would restore it.
+    Desktop.type!(desktop, window, "hello there")
+
+    assert_receive {:gpui, ^runtime,
+                    %GPUI.Runtime.Update{
+                      snapshot: %{windows: [%{root: %{assigns: %{draft: "hello there"}}}]}
+                    }},
+                   3_000
+  end
+
   test "desktop wheel input changes a distant source-backed range", %{desktop: desktop} do
     runtime = start_runtime!(desktop, app: SourceListApp, poll_interval: 10)
 

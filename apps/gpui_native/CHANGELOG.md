@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- Text typed into a `text_input` inside a `virtual_list` or `tree` item is no longer
+  cleared when another list or tree with an id that starts the same, such as `notes`
+  and `notes-archive`, redraws.
+
 ### Compatibility
 
 - Documented that native Windows windows require an interactive desktop session;

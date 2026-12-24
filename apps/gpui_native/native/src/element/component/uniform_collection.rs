@@ -1,8 +1,8 @@
 #![cfg(feature = "components")]
 
 use crate::element::component_registry::ComponentRegistry;
-use crate::{gpui, NativeTextInput};
-use std::collections::HashMap;
+use crate::{gpui, NativeTextInput, SharedRuntime};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 pub(crate) struct ComponentUniformCollection {
@@ -42,6 +42,27 @@ impl ComponentUniformCollection {
         if let Some((_id, index)) = reveal {
             self.scroll_handle
                 .scroll_to_item(index, scroll_strategy(strategy));
+        }
+    }
+
+    /// Drops the inputs of items no longer drawn, each with its own text. Ids may contain
+    /// `-`, so another collection's inputs can start with this one's prefix.
+    pub(crate) fn retain_inputs(&mut self, active: &HashSet<String>, runtime: &SharedRuntime) {
+        let mut removed = Vec::new();
+        self.input_entities.retain(|input_id, _entity| {
+            let keep = active.contains(input_id);
+            if !keep {
+                removed.push(input_id.clone());
+            }
+            keep
+        });
+        if removed.is_empty() {
+            return;
+        }
+        if let Ok(mut values) = runtime.input_values.lock() {
+            for input_id in &removed {
+                values.remove(input_id);
+            }
         }
     }
 

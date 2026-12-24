@@ -288,17 +288,8 @@ fn render_visible_items(
         rendered.push(element.into_any_element());
     }
 
-    component
-        .input_entities
-        .retain(|input_id, _entity| active_input_ids.contains(input_id));
+    component.retain_inputs(&active_input_ids, &runtime);
     component.components.finish_render(window, cx);
-
-    let input_prefix = format!("gpui-elixir-input-{window_id}-virtual-{list_id}-");
-    if let Ok(mut input_values) = runtime.input_values.lock() {
-        input_values.retain(|input_id, _value| {
-            !input_id.starts_with(&input_prefix) || active_input_ids.contains(input_id)
-        });
-    }
     rendered
 }
 
