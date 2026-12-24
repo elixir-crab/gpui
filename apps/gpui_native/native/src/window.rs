@@ -480,6 +480,10 @@ pub(crate) enum WindowCommand {
     PlatformClosed {
         platform_id: gpui::WindowId,
     },
+    /// Frees the GPU texture of an image that is no longer installed as a resource.
+    DropImage {
+        image: std::sync::Arc<gpui::RenderImage>,
+    },
 }
 
 #[cfg(all(feature = "real-gpui", feature = "components"))]
@@ -697,6 +701,12 @@ fn handle_window_command(
         }
         WindowCommand::PlatformClosed { platform_id } => {
             handle_platform_window_closed(windows, platform_id);
+        }
+        WindowCommand::DropImage { image } => {
+            cx.drop_image(image, None);
+            // GPUI can present the last scene again without drawing, and that scene may
+            // still use the freed texture.
+            cx.refresh_windows();
         }
     }
 

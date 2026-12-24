@@ -10,6 +10,9 @@
 - Install source-built NIF variants into Mix's copied `_build` `priv/native`
   directory when `priv` is a physical copy rather than a symlink (such as on
   Windows without Developer Mode).
+- Raster images draw with their red and blue channels in the right order.
+- An installed raster resource keeps one GPU texture across frames, and replacing
+  or dropping the resource frees it.
 
 ### Compatibility
 

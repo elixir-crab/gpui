@@ -48,7 +48,7 @@ use event::{TransferEventValue, TransferPayload};
 #[cfg(feature = "real-gpui")]
 use input::{bind_input_keys, NativeTextInput};
 #[cfg(feature = "real-gpui")]
-use resource::{decode_raster_resource, decode_resource_ref, ImageData, RasterData};
+use resource::{decode_raster_resource, decode_resource_ref, ImageData};
 use runtime::{RuntimeResource, SharedRuntime};
 #[cfg(feature = "components")]
 use text_buffer::{
