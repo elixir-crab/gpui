@@ -7,6 +7,9 @@
 - Own the `GPUI.Tailwind` class-normalization ETS cache in a dedicated
   unlinked hibernated process so exiting short-lived callers cannot destroy the
   table for concurrent renders or tests.
+- Resolve Windows 8.3 short paths (such as `RUNNER~1` in `TEMP`) to their long
+  names in `GPUI.Dev.Reload` before starting the file watcher so file change
+  events match watched paths and trigger reloads.
 
 ## 0.2.0-rc.1 - 2026-09-02
 
