@@ -14,6 +14,9 @@ pub(crate) struct ElementRenderContext<'a, 'cx> {
     pub(crate) runtime: SharedRuntime,
     pub(crate) window_id: u64,
     pub(crate) next_element_id: usize,
+    /// Pre-order position in the rendered tree, used only for `InspectMeta::index`.
+    /// Never used for GPUI element ids, input keys, scroll keys, or focus keys.
+    pub(crate) tree_index: usize,
     pub(crate) id_namespace: String,
     pub(crate) active_input_ids: &'a mut HashSet<String>,
     pub(crate) input_entities: &'a mut HashMap<String, gpui::Entity<NativeTextInput>>,
@@ -30,6 +33,171 @@ impl ElementRenderContext<'_, '_> {
         self.next_element_id += 1;
         element_id
     }
+
+    fn allocate_tree_index(&mut self) -> usize {
+        let tree_index = self.tree_index;
+        self.tree_index += 1;
+        tree_index
+    }
+
+    /// The tree position allocated for the node currently being rendered.
+    #[cfg(feature = "components")]
+    pub(crate) fn current_tree_index(&self) -> usize {
+        self.tree_index.saturating_sub(1)
+    }
+
+    /// Numbers what renders next from inside the node at tree position `index`: for a
+    /// component that renders a child component's children itself, not through
+    /// `ElementNode::render` (a popover's trigger, a sidebar's header).
+    #[cfg(feature = "components")]
+    pub(crate) fn enter_tree(&mut self, index: usize) {
+        self.tree_index = index + 1;
+    }
+
+    /// Renders `node`, a child at tree position `index` of the component rendering it.
+    #[cfg(feature = "components")]
+    pub(crate) fn render_at_tree(&mut self, index: usize, node: ElementNode) -> gpui::AnyElement {
+        self.tree_index = index;
+        node.render(self)
+    }
+}
+
+/// Appends `children` to `element`, attaching a `children_recorder` when inspection is
+/// enabled so component controls directly inside `element` (slots, lazy items, table
+/// cells, the root viewport, plain containers) record their bounds. `offset` is the
+/// number of synthetic children already added to `element` before `children`.
+#[cfg(feature = "real-gpui")]
+pub(crate) fn render_inspected_children(
+    mut element: gpui::Div,
+    offset: usize,
+    children: Vec<ElementNode>,
+    context: &mut ElementRenderContext<'_, '_>,
+) -> gpui::Div {
+    use gpui::ParentElement;
+
+    let inspecting = context.runtime.inspector.enabled();
+    let mut component_metas = Vec::new();
+    for (position, child) in children.into_iter().enumerate() {
+        if inspecting {
+            if let Some(meta) = crate::inspect::component_meta(
+                &child,
+                context.tree_index,
+                context.window_id,
+                &context.id_namespace,
+            ) {
+                component_metas.push((offset + position, meta));
+            }
+        }
+        element = element.child(child.render(context));
+    }
+    if !component_metas.is_empty() {
+        element = element.on_children_prepainted(crate::inspect::children_recorder(
+            component_metas,
+            context.runtime.clone(),
+            context.window_id,
+        ));
+    }
+    element
+}
+
+/// Renders `child`, attaching a layout-transparent observer when inspection is enabled
+/// and `child` is a component control, so controls placed directly in non-`Div` widget
+/// slots (accordion items, sidebar headers, split panes, buttons, checkboxes) are
+/// recorded without adding wrapper elements.
+#[cfg(all(feature = "real-gpui", feature = "components"))]
+pub(crate) fn render_inspected_child(
+    child: ElementNode,
+    context: &mut ElementRenderContext<'_, '_>,
+) -> gpui::AnyElement {
+    let meta = context.runtime.inspector.enabled().then(|| {
+        crate::inspect::component_meta(
+            &child,
+            context.tree_index,
+            context.window_id,
+            &context.id_namespace,
+        )
+    });
+    let rendered = child.render(context);
+    match meta.flatten() {
+        Some(meta) => crate::inspect::observe_element(
+            rendered,
+            meta,
+            context.runtime.clone(),
+            context.window_id,
+        ),
+        None => rendered,
+    }
+}
+
+/// The tree position of each of `children`, the children of the node at `index`.
+#[cfg(feature = "components")]
+pub(crate) fn child_positions(index: usize, children: &[ElementNode]) -> Vec<usize> {
+    let mut next = index + 1;
+    children
+        .iter()
+        .map(|child| {
+            let position = next;
+            next += child.tree_len();
+            position
+        })
+        .collect()
+}
+
+/// Records a lazily rendered item (a virtual list's row) at tree position `index`: its
+/// element, a child of the item's own `div`, reports that div's bounds.
+#[cfg(feature = "components")]
+pub(crate) fn item_observer(
+    index: usize,
+    id: &str,
+    tag: &str,
+    clickable: bool,
+    runtime: &SharedRuntime,
+    window_id: u64,
+) -> Option<gpui::AnyElement> {
+    runtime.inspector.enabled().then(|| {
+        let meta = crate::inspect::InspectMeta {
+            id: Some(id.to_string()),
+            features: if clickable {
+                vec!["click".to_string()]
+            } else {
+                Vec::new()
+            },
+            ..crate::inspect::InspectMeta::leaf(index, tag, None, None)
+        };
+        crate::inspect::element_observer(meta, runtime.clone(), window_id)
+    })
+}
+
+/// Records a lazily rendering collection at tree position `index`, scrolled by `scroll`
+/// (feature `scroll_x` when it scrolls sideways too, as a data table's columns do) and,
+/// when it takes keyboard focus, focused through `focus`. Its element is its first
+/// child, so it is recorded before (under) its items.
+#[cfg(feature = "components")]
+pub(crate) fn collection_observer(
+    index: usize,
+    id: &str,
+    tag: &str,
+    scroll: crate::inspect::InspectScroll,
+    focus: Option<gpui::FocusHandle>,
+    context: &ElementRenderContext<'_, '_>,
+) -> Option<gpui::AnyElement> {
+    context.runtime.inspector.enabled().then(|| {
+        let mut features = vec!["scroll".to_string()];
+        if matches!(scroll, crate::inspect::InspectScroll::Grid { .. }) {
+            features.push("scroll_x".to_string());
+        }
+        if focus.is_some() {
+            features.push("focus".to_string());
+        }
+        let meta = crate::inspect::InspectMeta {
+            id: Some(id.to_string()),
+            features,
+            focus,
+            scroll: Some(scroll),
+            ..crate::inspect::InspectMeta::leaf(index, tag, None, None)
+        };
+        crate::inspect::element_observer(meta, context.runtime.clone(), context.window_id)
+    })
 }
 
 #[cfg(feature = "real-gpui")]
@@ -60,25 +228,163 @@ impl ElementNode {
 
     pub(crate) fn render(self, context: &mut ElementRenderContext<'_, '_>) -> gpui::AnyElement {
         let element_id = context.allocate_element_id();
+        let tree_index = context.allocate_tree_index();
+        let inspecting = context.runtime.inspector.enabled();
 
         match self {
             Self::Viewport(node) => render_viewport_primitive(node.children, context),
-            Self::Text(node) => render_text_primitive(node.text, node.style),
-            Self::Image(node) => render_image_primitive(
-                node.image,
-                node.style,
-                node.label,
-                format!("{}-image-{element_id}", context.id_namespace),
-                context.runtime.clone(),
-                context.window_id,
-            ),
-            Self::Input(input) => render_input_primitive(element_id, input, context),
+            Self::Text(node) => {
+                if inspecting {
+                    let full_text = node.text.clone();
+                    let styled = apply_generated_render_styles(gpui::div(), node.style);
+                    let styled_text = gpui::StyledText::new(gpui::SharedString::from(node.text));
+                    let mut meta = crate::inspect::InspectMeta::leaf(
+                        tree_index,
+                        "text",
+                        None,
+                        Some(full_text),
+                    );
+                    meta.drawn = Some(styled_text.layout().clone());
+                    let observer = crate::inspect::element_observer(
+                        meta,
+                        context.runtime.clone(),
+                        context.window_id,
+                    );
+                    render_inspected_text_primitive(styled, styled_text, observer)
+                } else {
+                    render_text_primitive(node.text, node.style)
+                }
+            }
+            Self::Image(node) => {
+                let observer = inspecting.then(|| {
+                    let meta = crate::inspect::InspectMeta::leaf(
+                        tree_index,
+                        "img",
+                        node.label.clone(),
+                        None,
+                    );
+                    crate::inspect::element_observer(
+                        meta,
+                        context.runtime.clone(),
+                        context.window_id,
+                    )
+                });
+                render_image_primitive(
+                    node.image,
+                    node.style,
+                    node.label,
+                    format!("{}-image-{element_id}", context.id_namespace),
+                    context.runtime.clone(),
+                    context.window_id,
+                    observer,
+                )
+            }
+            Self::Input(input) => render_input_primitive(element_id, tree_index, input, context),
             Self::AnchoredLayer(layer) => render_anchored_layer_primitive(layer, context),
             Self::TextSurface(surface) => {
                 render_text_surface_primitive(element_id, surface, context)
             }
-            Self::Div(node) => render_container_primitive(element_id, node, context),
-            component => render_generated_component_node(component, element_id, context),
+            Self::Div(node) => render_container_primitive(element_id, tree_index, node, context),
+            component => {
+                if inspecting {
+                    // A component takes exactly the tree positions of its nodes, however
+                    // many elements it draws (a virtual list renders only visible items):
+                    // what follows it stands where the tree has it.
+                    let end = tree_index + component.tree_len();
+                    let element = render_generated_component_node(component, element_id, context);
+                    debug_assert!(
+                        context.tree_index <= end,
+                        "component rendered past its tree positions: {} > {end}",
+                        context.tree_index
+                    );
+                    context.tree_index = end;
+                    element
+                } else {
+                    render_generated_component_node(component, element_id, context)
+                }
+            }
+        }
+    }
+
+    /// Number of pre-order tree positions this node and its descendants occupy.
+    pub(crate) fn tree_len(&self) -> usize {
+        1 + self.children().iter().map(Self::tree_len).sum::<usize>()
+    }
+
+    #[cfg(feature = "components")]
+    fn children(&self) -> &[ElementNode] {
+        match self {
+            Self::Viewport(node) => &node.children,
+            Self::Div(node) => &node.children,
+            Self::AnchoredLayer(node) => &node.children,
+            Self::EdgeFadeComponent(node) => &node.children,
+            Self::FrostComponent(node) => &node.children,
+            Self::DropTargetComponent(node) => &node.children,
+            Self::SplitComponent(node) => &node.children,
+            Self::ButtonComponent(node) => &node.children,
+            Self::PopoverComponent(node) => &node.children,
+            Self::PopoverTriggerComponent(node) => &node.children,
+            Self::PopoverContentComponent(node) => &node.children,
+            Self::TooltipComponent(node) => &node.children,
+            Self::TooltipTriggerComponent(node) => &node.children,
+            Self::DialogComponent(node) => &node.children,
+            Self::DialogTriggerComponent(node) => &node.children,
+            Self::DialogContentComponent(node) => &node.children,
+            Self::DropdownMenuComponent(node) => &node.children,
+            Self::DropdownMenuTriggerComponent(node) => &node.children,
+            Self::CheckboxComponent(node) => &node.children,
+            Self::AccordionComponent(node) => &node.children,
+            Self::AccordionItemComponent(node) => &node.children,
+            Self::VirtualListComponent(node) => &node.children,
+            Self::VirtualListItemComponent(node) => &node.children,
+            Self::VirtualCollectionComponent(node) => &node.children,
+            Self::VirtualItemComponent(node) => &node.children,
+            Self::DataTableComponent(node) => &node.children,
+            Self::TableRowComponent(node) => &node.children,
+            Self::TreeComponent(node) => &node.children,
+            Self::TreeItemComponent(node) => &node.children,
+            Self::CodeViewerComponent(node) => &node.children,
+            Self::SidebarComponent(node) => &node.children,
+            Self::SidebarHeaderComponent(node) => &node.children,
+            Self::SidebarGroupComponent(node) => &node.children,
+            Self::SidebarMenuComponent(node) => &node.children,
+            Self::StatusBarComponent(node) => &node.children,
+            Self::StatusItemComponent(node) => &node.children,
+            Self::TextSurface(_)
+            | Self::Input(_)
+            | Self::PaintComponent(_)
+            | Self::ProgressComponent(_)
+            | Self::DropdownMenuItemComponent(_)
+            | Self::InputComponent(_)
+            | Self::SelectComponent(_)
+            | Self::ComboboxComponent(_)
+            | Self::SwitchComponent(_)
+            | Self::RadioGroupComponent(_)
+            | Self::RichTextComponent(_)
+            | Self::TableColumnComponent(_)
+            | Self::CodeLineComponent(_)
+            | Self::SidebarItemComponent(_)
+            | Self::SeparatorComponent(_)
+            | Self::TabsComponent(_)
+            | Self::SliderComponent(_)
+            | Self::Image(_)
+            | Self::Text(_) => &[],
+        }
+    }
+
+    #[cfg(not(feature = "components"))]
+    fn children(&self) -> &[ElementNode] {
+        match self {
+            Self::Viewport(node) => &node.children,
+            Self::Div(node) => &node.children,
+            Self::AnchoredLayer(node) => &node.children,
+            Self::EdgeFadeComponent(node) => &node.children,
+            Self::FrostComponent(node) => &node.children,
+            Self::TextSurface(_)
+            | Self::Input(_)
+            | Self::PaintComponent(_)
+            | Self::Image(_)
+            | Self::Text(_) => &[],
         }
     }
 }
@@ -290,19 +596,18 @@ pub(crate) fn render_viewport_primitive(
     children: Vec<ElementNode>,
     context: &mut ElementRenderContext<'_, '_>,
 ) -> gpui::AnyElement {
-    use gpui::{div, IntoElement, ParentElement, Styled};
+    use gpui::{div, IntoElement, Styled};
 
     let viewport_size = context.window.viewport_size();
-
-    div()
+    let element = div()
         .absolute()
         .inset_0()
         .w(viewport_size.width)
         .h(viewport_size.height)
         .flex()
-        .flex_col()
-        .children(children.into_iter().map(|child| child.render(context)))
-        .into_any_element()
+        .flex_col();
+
+    render_inspected_children(element, 0, children, context).into_any_element()
 }
 
 #[cfg(feature = "real-gpui")]
@@ -315,6 +620,17 @@ pub(crate) fn render_text_primitive(text: String, style: StyleAttrs) -> gpui::An
 }
 
 #[cfg(feature = "real-gpui")]
+fn render_inspected_text_primitive(
+    styled: gpui::Div,
+    text: gpui::StyledText,
+    observer: gpui::AnyElement,
+) -> gpui::AnyElement {
+    use gpui::{IntoElement, ParentElement};
+
+    styled.child(text).child(observer).into_any_element()
+}
+
+#[cfg(feature = "real-gpui")]
 pub(crate) fn render_image_primitive(
     image: ImageData,
     style: StyleAttrs,
@@ -322,6 +638,7 @@ pub(crate) fn render_image_primitive(
     element_id: String,
     runtime: SharedRuntime,
     window_id: u64,
+    observer: Option<gpui::AnyElement>,
 ) -> gpui::AnyElement {
     use gpui::{
         div, img, InteractiveElement, IntoElement, ParentElement, Role, StatefulInteractiveElement,
@@ -352,6 +669,7 @@ pub(crate) fn render_image_primitive(
 
     let mut element = apply_generated_render_styles(div(), style)
         .child(image)
+        .children(observer)
         .id(element_id);
     if let Some(label) = label {
         element = element.role(Role::Image).aria_label(label);
@@ -464,6 +782,7 @@ pub(crate) fn render_text_surface_primitive(
 #[cfg(feature = "real-gpui")]
 pub(crate) fn render_input_primitive(
     element_id: usize,
+    tree_index: usize,
     input_node: InputNode,
     context: &mut ElementRenderContext<'_, '_>,
 ) -> gpui::AnyElement {
@@ -522,6 +841,33 @@ pub(crate) fn render_input_primitive(
     };
 
     let focus_handle = input.read(context.cx).native_focus_handle();
+    let inspecting = runtime.inspector.enabled();
+    if inspecting {
+        if let Ok(mut handles) = runtime.focus_handles.lock() {
+            handles.insert((window_id, public_id.clone()), focus_handle.clone());
+        }
+    }
+    let observer = inspecting.then(|| {
+        crate::inspect::element_observer(
+            crate::inspect::InspectMeta {
+                id: Some(public_id.clone()),
+                index: tree_index as u32,
+                tag: "text_input".to_string(),
+                features: vec!["focus".to_string()],
+                role: Some("textbox".to_string()),
+                label: placeholder.clone(),
+                text: None,
+                focus: Some(focus_handle.clone()),
+                value_key: Some(input_id.clone()),
+                value: None,
+                owner: None,
+                drawn: None,
+                scroll: None,
+            },
+            runtime.clone(),
+            window_id,
+        )
+    });
     let install = if focus_enabled {
         runtime
             .focus_observers
@@ -552,7 +898,9 @@ pub(crate) fn render_input_primitive(
         );
     }
 
-    let element = apply_generated_render_styles(div(), style).child(input);
+    let element = apply_generated_render_styles(div(), style)
+        .child(input)
+        .children(observer);
     apply_input_events(element, input_id, keydown, keyup, runtime, window_id)
 }
 
@@ -779,6 +1127,7 @@ pub(crate) fn apply_window_control(
 #[cfg(feature = "real-gpui")]
 pub(crate) fn render_container_primitive(
     element_id: usize,
+    tree_index: usize,
     node: ContainerNode,
     context: &mut ElementRenderContext<'_, '_>,
 ) -> gpui::AnyElement {
@@ -809,6 +1158,9 @@ pub(crate) fn render_container_primitive(
     let window_id = context.window_id;
     let mut element = apply_generated_render_styles(div(), style);
     element = apply_container_semantics(element, tag);
+
+    let inspecting = runtime.inspector.enabled();
+    let synthetic_children = usize::from(bounds_change.is_some()) + usize::from(inspecting);
 
     if let Some(event) = bounds_change {
         use gpui::Styled;
@@ -860,9 +1212,44 @@ pub(crate) fn render_container_primitive(
         element = element.child(observer);
     }
 
-    for child in children {
-        element = element.child(child.render(context));
+    if inspecting {
+        let features = [
+            (click.is_some(), "click"),
+            (
+                focus_request > 0 || focus.is_some() || blur.is_some(),
+                "focus",
+            ),
+            (tag == GeneratedElementTag::Scroll, "scroll"),
+        ]
+        .into_iter()
+        .filter(|(has, _name)| *has)
+        .map(|(_has, name)| name.to_string())
+        .collect();
+        let meta = crate::inspect::InspectMeta {
+            id: stable_id.clone(),
+            index: tree_index as u32,
+            tag: format!("{tag:?}").to_lowercase(),
+            features,
+            role: accessibility
+                .role
+                .map(|role| format!("{role:?}").to_lowercase()),
+            label: accessibility.label.clone(),
+            text: None,
+            focus: None,
+            value_key: None,
+            value: None,
+            owner: None,
+            drawn: None,
+            scroll: None,
+        };
+        element = element.child(crate::inspect::element_observer(
+            meta,
+            runtime.clone(),
+            window_id,
+        ));
     }
+
+    element = render_inspected_children(element, synthetic_children, children, context);
 
     let motion = |stable_id: String| ContainerMotion {
         stable_id,

@@ -189,11 +189,13 @@ pub(crate) fn open_window_impl<'a>(
     let min_size = min_width.zip(min_height);
     let commands = validate_window_commands(commands)?;
     let shared_window = Arc::new(WindowState::new(tree, commands));
+    // The window opens drawing its first tree, of this generation.
+    let generation = shared_window.tree_generation();
     let (reply, receiver) = std::sync::mpsc::sync_channel(1);
 
     let command = WindowCommand::Open {
         runtime_id: runtime.id,
-        title: title.clone(),
+        title,
         window_id,
         width,
         height,
@@ -210,7 +212,7 @@ pub(crate) fn open_window_impl<'a>(
 
     encode_command_result(
         env,
-        execute_window_command(&runtime, command, receiver).map(|()| title),
+        execute_window_command(&runtime, command, receiver).map(|()| generation),
     )
 }
 
@@ -256,9 +258,15 @@ pub(crate) fn update_window_impl<'a>(
         reply,
     };
 
+    // The tree's generation: what layouts of the frames drawing it report.
     encode_command_result(
         env,
-        execute_window_command(&runtime, command, receiver).map(|()| window_id),
+        execute_window_command_with_timeout(
+            &runtime,
+            command,
+            receiver,
+            std::time::Duration::from_secs(5),
+        ),
     )
 }
 
@@ -308,6 +316,25 @@ pub(crate) fn await_frame_impl<'a>(
             std::time::Duration::from_millis(timeout_ms),
         )
         .map(|()| window_id),
+    )
+}
+
+#[cfg(feature = "real-gpui")]
+pub(crate) fn draw_window_impl<'a>(
+    env: Env<'a>,
+    runtime: ResourceArc<RuntimeResource>,
+    window_id: u64,
+) -> NifResult<Term<'a>> {
+    let (reply, receiver) = std::sync::mpsc::sync_channel(1);
+    let command = WindowCommand::Draw {
+        runtime_id: runtime.id,
+        window_id,
+        reply,
+    };
+
+    encode_command_result(
+        env,
+        execute_window_command(&runtime, command, receiver).map(|()| window_id),
     )
 }
 
@@ -610,6 +637,7 @@ pub(crate) fn inject_event_impl<'a>(
                     window_id,
                     event: event_name,
                     value,
+                    masked: false,
                 },
             )?;
         }

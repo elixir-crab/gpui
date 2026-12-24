@@ -266,6 +266,8 @@ generate "native-stubs", "apps/gpui/lib/gpui/native/generated.ex" do
           frame_token: MetaAST.function!(GPUI.Codegen.Native.Window, :frame_token),
           await_frame_after: MetaAST.function!(GPUI.Codegen.Native.Window, :await_frame_after),
           set_theme: MetaAST.function!(GPUI.Codegen.Native.Window, :set_theme),
+          inspect_layout: MetaAST.function!(GPUI.Codegen.Native.Window, :inspect_layout),
+          draw_window: MetaAST.function!(GPUI.Codegen.Native.Window, :draw_window),
           put_resource: MetaAST.function!(GPUI.Codegen.Native.ResourceBoundary, :put_resource),
           drop_resource: MetaAST.function!(GPUI.Codegen.Native.ResourceBoundary, :drop_resource),
           drain_events: MetaAST.function!(GPUI.Codegen.Native.EventBoundary, :drain_events),
@@ -282,7 +284,8 @@ generate "native-stubs", "apps/gpui/lib/gpui/native/generated.ex" do
             MetaAST.function!(GPUI.Codegen.Native.TestBoundary, :native_test_focus),
           native_test_click:
             MetaAST.function!(GPUI.Codegen.Native.TestBoundary, :native_test_click),
-          native_test_drag: MetaAST.function!(GPUI.Codegen.Native.TestBoundary, :native_test_drag),
+          native_test_drag:
+            MetaAST.function!(GPUI.Codegen.Native.TestBoundary, :native_test_drag),
           native_test_click_at:
             MetaAST.function!(GPUI.Codegen.Native.TestBoundary, :native_test_click_at),
           native_test_scroll:

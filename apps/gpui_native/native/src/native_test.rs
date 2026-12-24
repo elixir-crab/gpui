@@ -282,7 +282,7 @@ fn handle_non_stop_command(session: &mut TestSession, command: TestCommand) {
         TestCommand::Render { tree, reply } => {
             let view = session.view.clone();
             view.update(&mut session.context.cx, |root, cx| {
-                *root.window_state.tree.lock().expect("native test tree") = *tree;
+                let _ = root.window_state.replace_tree(*tree);
                 cx.notify();
             });
             session.context.run_until_parked();

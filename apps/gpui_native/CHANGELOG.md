@@ -16,6 +16,14 @@
 - Bind select all, copy, cut and paste in `text_input` to Ctrl on Linux and Windows. They
   answered to Cmd only.
 
+### Added
+
+- Add on-demand native layout recording (`inspect_layout` NIF and
+  `GPUI.Display.Native.inspect_layout/2`) with per-tree generation pairing, text run
+  truncation detection, dialog layer recording, and pre-order tree-position numbering
+  across nested components and lazy collections. A window that other windows cover is
+  drawn when it is read (`GPUI.Display.Native.draw_window/2`).
+
 ### Compatibility
 
 - Documented that native Windows windows require an interactive desktop session;

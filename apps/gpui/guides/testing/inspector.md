@@ -1,0 +1,134 @@
+# Inspecting a running app
+
+`GPUI.Inspector` inspects a running `GPUI.Runtime` without changing application state:
+where every element and text run is laid out on screen, what is under a point, an
+accessibility outline of the window, its rendered tree, handled events, root assigns,
+and waiting assertions that retry until a condition holds.
+
+Layout recording in `GPUI.Display.Native` stays off until something asks for a layout,
+so an application that is not inspected does not record bounds or extra per-render
+inspection state. Once enabled, recording remains on for the lifetime of that runtime
+and `GPUI.Display.Native` retains up to 64 recent synchronized trees per window to pair
+each frame with the tree it drew.
+
+## Finding runtimes and windows
+
+```elixir
+[runtime | _] = GPUI.Inspector.runtimes()
+GPUI.Inspector.windows(runtime)
+#=> [%{id: 1, title: "Inbox", size: [800, 600]}]
+```
+
+Every inspection function takes a `GPUI.Runtime` and an optional `:window` id (the first
+window by default).
+
+## Reading the window
+
+### Accessibility outline
+
+`GPUI.Inspector.aria_snapshot/2` outlines every visible element with a role, its
+accessible name, its `#id` when it has one, its state, and the text runs between them:
+
+```elixir
+%{snapshot: outline} = GPUI.Inspector.aria_snapshot(runtime)
+```
+
+```text
+- textbox "Title" #title: Invoice 7
+- checkbox "Send copy" #copy [checked]
+- combobox "Language" #language: rust
+- button "Save" #save [disabled]
+```
+
+Pass `format: :tree` for structured maps (`role`, `name`, `id`, state, a select's or
+combobox's `options`, `children`), or `within: target` to scope the snapshot to one
+element.
+
+### Layout, queries, and hit stacks
+
+- `GPUI.Inspector.layout/2` returns the window viewport and every laid-out element with
+  bounds (`x`, `y`, `width`, `height` in window points from the content top-left), paint
+  `order` (later is drawn over earlier), `features` (`click`, `file_drop`, `focus`,
+  `scroll`, `scroll_x`), `role`, `name`, `label`, `text`, state (`visible`, `enabled`,
+  `checked`, `selected`, `expanded`, `value`, `focused`, `editable`), and `scroll`
+  (`offset` and `max`) on scrollable collections (`GPUI.UI.virtual_collection/1`,
+  `GPUI.UI.virtual_list/1`, `GPUI.UI.tree/1`, `GPUI.UI.data_table/1`).
+- `GPUI.Inspector.find/3` searches laid-out elements by string (exact id first, then
+  exact label/name/text, then case-insensitive substring) or by a
+  `GPUI.Inspector.Locator` selector.
+- `GPUI.Inspector.at/3` returns what is under `{x, y}`: `top`, the full `stack` topmost
+  first (respecting container clips), and `handlers` mapping each interaction feature to
+  the topmost element that handles it.
+- `GPUI.Inspector.tree/2` returns the rendered element tree joined with layout bounds,
+  features, and state (pass `all: true` to keep unlabelled wrapper containers). On a
+  display without layout, `tree/2` still returns the rendered tree alone.
+- `GPUI.Inspector.events/2` returns the most recent handled events (default 50),
+  replacing the `:value` of events from masked `GPUI.UI.input/1` controls with
+  `"[masked]"`.
+- `GPUI.Inspector.assigns/2` returns the window's root view assigns as they are: any
+  secret the application stores in assigns (such as a password) is visible here,
+  including in a failing `expect(runtime, nil, assigns: ..., equals: ...)`.
+
+## Targets and selectors
+
+A target (`GPUI.Inspector.Locator`) is one of:
+
+- a string: matched against element `id`, then accessibility label, then exact text run
+  text, then `#id` (as written by `aria_snapshot/2`);
+- `{x, y}`: a point in window coordinates;
+- a selector map or keyword list with any combination of:
+
+| Key | Matches |
+| --- | --- |
+| `role:` | accessibility role (`"button"`, `"textbox"`, `"checkbox"`, …; a clickable element without a role is `"button"`) |
+| `name:` | accessible name (label, else text inside) |
+| `text:` | text run's text, or a control's own label |
+| `label:` | accessibility label |
+| `test_id:` | exact element `id` |
+| `tag:` | element tag (`"div"`, `"ui_button"`, `"text_input"`, …) |
+| `has_text:` | text anywhere inside the element |
+| `within:` | another target the element must be inside |
+| `nth:` | pick one match in document order (`0` first, `-1` last); in `find/3`, counts undrawn items of lazy collections too |
+| `exact:` | `true` for whole-string, case-sensitive matching instead of case-insensitive substring |
+
+String patterns written `"/pattern/flags"` or Elixir `Regex` values match as regular
+expressions. A selector passed to `expect/4` or `within:` must match exactly one element
+unless `nth:` is given; ambiguous selectors raise with the list of matches, and missing
+targets suggest the closest candidates.
+
+## Waiting and assertions
+
+```elixir
+GPUI.Inspector.wait_for(runtime, "Saved", timeout: 2_000)
+GPUI.Inspector.wait_for(runtime, %{role: "dialog"}, gone: true)
+
+GPUI.Inspector.expect(runtime, "status", [text: "Saved", exact: true])
+GPUI.Inspector.expect(runtime, [role: "button", name: "Save"], disabled: true)
+GPUI.Inspector.expect(runtime, [role: "listitem", within: "inbox"], count: 3)
+GPUI.Inspector.expect(runtime, nil, assigns: [:document, :title], equals: "Invoice 8")
+```
+
+Supported `expect/4` assertions: `text:` (with optional `exact: true`), `value:`,
+`visible:`, `hidden: true`, `enabled:`, `disabled: true`, `checked:`, `focused:`,
+`selected:`, `expanded:`, `count:`, and `assigns: path, equals: value`.
+
+Both `wait_for/3` and `expect/4` retry across frames until `:timeout` ms (default 5000)
+pass, raising `ArgumentError` with the last observed value on timeout. String `wait_for`
+and non-exact `text:` assertions include a `:note` when they only matched a substring of
+longer text.
+
+## Frame synchronization and display support
+
+Reads wait for the frame that drew the window's latest tree, so a read right after
+`GPUI.Runtime.send_view/3` or another synchronized update sees what the view rendered.
+Each layout is paired with the exact tree that frame drew: `GPUI.Display.Native` tags
+each tree with a generation and returns the matching tree alongside the layout, while
+custom displays that do not report generations are fenced by verifying the window's tree
+did not change during the read.
+
+The window doesn't have to be in view: one that other windows cover, which the system
+stops asking for frames, is drawn for the read, about a tenth of a second later. A window
+that still hasn't drawn within the timeout raises an error instead of returning a stale
+layout. A display that does not implement `c:GPUI.Display.inspect_layout/2`
+(such as `GPUI.Test.Display`) still supports `runtimes/0`, `windows/1`, `tree/2`,
+`events/2`, and `assigns/2`, and raises a clear error on layout reads.

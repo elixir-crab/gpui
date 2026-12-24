@@ -10,6 +10,12 @@
 - Resolve Windows 8.3 short paths (such as `RUNNER~1` in `TEMP`) to their long
   names in `GPUI.Dev.Reload` before starting the file watcher so file change
   events match watched paths and trigger reloads.
+### Added
+
+- Add read-only `GPUI.Inspector` (`runtimes/0`, `windows/1`, `layout/2`, `tree/2`,
+  `find/3`, `at/3`, `aria_snapshot/2`, `wait_for/3`, `expect/4`, `events/2`,
+  `assigns/2`), `GPUI.Inspector.Locator`, and optional `c:GPUI.Display.inspect_layout/2`
+  and `GPUI.Runtime.inspect_layout/2` callbacks.
 
 ## 0.2.0-rc.1 - 2026-09-02
 

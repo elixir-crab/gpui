@@ -262,6 +262,7 @@ pub(crate) fn render(
                                 window_id,
                                 event,
                                 value: Some(crate::EventValue::String(value)),
+                                masked: false,
                             },
                         );
                     }
@@ -320,6 +321,14 @@ pub(crate) fn render(
     surface.update_focus_events(node.focus.clone(), node.blur.clone());
 
     let focus_handle = surface.state_focus_handle(context.cx);
+    if context.runtime.inspector.enabled() {
+        if let Ok(mut handles) = context.runtime.focus_handles.lock() {
+            handles.insert(
+                (context.window_id, surface_id.clone()),
+                focus_handle.clone(),
+            );
+        }
+    }
     if node.focus.is_some() || node.blur.is_some() {
         let key = (context.window_id, surface_id.clone());
         if let Ok(mut bindings) = context.runtime.focus_bindings.lock() {

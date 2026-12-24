@@ -172,6 +172,7 @@ impl NativeTextInput {
                     window_id: self.window_id,
                     event: event.clone(),
                     value: Some(EventValue::String(value)),
+                    masked: false,
                 },
             )
             .is_err()

@@ -462,6 +462,7 @@ fn emit_link(runtime: &crate::SharedRuntime, window_id: u64, event: &str, link: 
             window_id,
             event: event.to_string(),
             value: Some(crate::EventValue::String(link.to_string())),
+            masked: false,
         },
     );
 }

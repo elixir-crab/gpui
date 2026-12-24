@@ -21,7 +21,11 @@ pub(crate) fn render(
     let expanded = node.expanded.iter().collect::<HashSet<_>>();
     let mut item_ids = Vec::new();
     let mut items = Vec::new();
-    for child in node.children {
+    // Each item's children are rendered here, numbered from where the item stands.
+    let inspecting = context.runtime.inspector.enabled();
+    let tree_index = context.current_tree_index();
+    let positions = inspecting.then(|| crate::element::child_positions(tree_index, &node.children));
+    for (position, child) in node.children.into_iter().enumerate() {
         let ElementNode::AccordionItemComponent(item) = child else {
             continue;
         };
@@ -36,10 +40,13 @@ pub(crate) fn render(
             None,
             context,
         );
+        if let Some(positions) = &positions {
+            context.enter_tree(positions[position]);
+        }
         let children = item
             .children
             .into_iter()
-            .map(|child| child.render(context))
+            .map(|child| crate::element::render_inspected_child(child, context))
             .collect::<Vec<_>>();
         item_ids.push(item_id);
         items.push((title, item_disabled, is_open, children));
@@ -106,13 +113,12 @@ pub(crate) fn render_item(
     use gpui::{IntoElement, ParentElement};
 
     let mut element = apply_component_styles(gpui::div(), node.style);
+    let offset = usize::from(node.title.is_some());
     if let Some(title) = node.title {
         element = element.child(title);
     }
-    for child in node.children {
-        element = element.child(child.render(context));
-    }
-    element.into_any_element()
+    crate::element::render_inspected_children(element, offset, node.children, context)
+        .into_any_element()
 }
 
 #[cfg(not(feature = "components"))]

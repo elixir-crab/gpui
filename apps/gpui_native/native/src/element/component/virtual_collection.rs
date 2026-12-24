@@ -101,6 +101,8 @@ impl ComponentVirtualCollection {
 #[derive(Clone, Debug)]
 struct VariableItem {
     id: String,
+    /// The item's tree position (`crate::element::child_positions`).
+    index: usize,
     revision: u64,
     style: crate::StyleAttrs,
     children: Vec<ElementNode>,
@@ -118,12 +120,20 @@ pub(crate) fn render(
     };
     use std::sync::Arc;
 
+    // The items render when they come into view, numbered from where they stand.
+    let inspecting = context.runtime.inspector.enabled();
+    let tree_index = context.current_tree_index();
+    let positions = inspecting.then(|| crate::element::child_positions(tree_index, &node.children));
     let items = node
         .children
         .iter()
-        .filter_map(|child| match child {
+        .enumerate()
+        .filter_map(|(position, child)| match child {
             ElementNode::VirtualItemComponent(item) => Some(VariableItem {
                 id: item.id.clone(),
+                index: positions
+                    .as_ref()
+                    .map_or(0, |positions| positions[position]),
                 revision: item.revision,
                 style: item.style.clone(),
                 children: item.children.clone(),
@@ -193,14 +203,29 @@ pub(crate) fn render(
 
     let items = Arc::new(items);
     let collection_id = node.id.clone();
+    let (layer, generation) = (
+        crate::inspect::current_layer(),
+        crate::inspect::current_generation(),
+    );
     let processor = context.cx.processor(move |root, index, window, cx| {
-        render_variable_item(root, &collection_id, &items[index], window, cx)
+        crate::inspect::in_layer(layer, generation, || {
+            render_variable_item(root, &collection_id, &items[index], window, cx)
+        })
     });
+    let observer = crate::element::collection_observer(
+        tree_index,
+        &node.id,
+        "ui_virtual_collection",
+        crate::inspect::InspectScroll::List(list_state.clone()),
+        None,
+        context,
+    );
 
     let element = apply_generated_render_styles(gpui::div(), node.style).id(node.id.clone());
     crate::element::register_test_target(element, node.id, None, context)
         .role(Role::List)
         .aria_label(node.label.unwrap_or_else(|| "Items".to_string()))
+        .children(observer)
         .child(list(list_state, processor).size_full())
         .into_any_element()
 }
@@ -226,11 +251,22 @@ fn render_variable_item(
     let item_state = component.item_states.entry(item.id.clone()).or_default();
     item_state.components.begin_render();
     let mut active_input_ids = HashSet::new();
-    let children = {
+    let observer = crate::element::item_observer(
+        item.index,
+        &item.id,
+        "ui_virtual_item",
+        false,
+        &runtime,
+        window_id,
+    );
+    let offset = usize::from(observer.is_some());
+    let element = apply_generated_render_styles(gpui::div(), item.style.clone()).children(observer);
+    let element = {
         let mut item_context = ElementRenderContext {
             runtime: runtime.clone(),
             window_id,
             next_element_id: 0,
+            tree_index: item.index + 1,
             id_namespace: format!("variable-{collection_id}-{}", item.id),
             active_input_ids: &mut active_input_ids,
             input_entities: &mut item_state.input_entities,
@@ -238,24 +274,24 @@ fn render_variable_item(
             window,
             cx,
         };
-        item.children
-            .clone()
-            .into_iter()
-            .map(|child| child.render(&mut item_context))
-            .collect::<Vec<_>>()
+        crate::element::render_inspected_children(
+            element,
+            offset,
+            item.children.clone(),
+            &mut item_context,
+        )
     };
     item_state
         .input_entities
         .retain(|input_id, _entity| active_input_ids.contains(input_id));
     item_state.components.finish_render(window, cx);
 
-    apply_generated_render_styles(gpui::div(), item.style.clone())
+    element
         .id(format!(
             "gpui-elixir-variable-item-{window_id}-{collection_id}-{}",
             item.id
         ))
         .role(Role::ListItem)
-        .children(children)
         .into_any_element()
 }
 

@@ -156,6 +156,7 @@ pub(crate) fn apply_input_events(
                     window_id,
                     event: event.clone(),
                     value,
+                    masked: false,
                 },
             );
         });
@@ -177,6 +178,7 @@ pub(crate) fn apply_input_events(
                     window_id,
                     event: event.clone(),
                     value,
+                    masked: false,
                 },
             );
         });

@@ -27,6 +27,8 @@ mod event;
 mod host;
 #[cfg(feature = "real-gpui")]
 mod input;
+#[cfg(feature = "real-gpui")]
+mod inspect;
 mod native_test;
 #[cfg(feature = "components")]
 mod rendered_control;
@@ -47,6 +49,8 @@ use event::{TextCaretGeometry, TextRangeGeometry, TextRectangle, TextViewportGeo
 use event::{TransferEventValue, TransferPayload};
 #[cfg(feature = "real-gpui")]
 use input::{bind_input_keys, NativeTextInput};
+#[cfg(feature = "real-gpui")]
+use inspect::inspect_layout_impl;
 #[cfg(feature = "real-gpui")]
 use resource::{decode_raster_resource, decode_resource_ref, ImageData};
 use runtime::{RuntimeResource, SharedRuntime};
