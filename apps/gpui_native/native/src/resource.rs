@@ -52,18 +52,21 @@ impl RasterData {
         .map_err(raster_error)
     }
 
-    pub(crate) fn render(self) -> gpui::AnyElement {
-        use gpui::{img, IntoElement, RenderImage};
+    /// Converts the raster into a GPU-uploadable image. Installed resources do this once,
+    /// so every frame that references them reuses one image (and one atlas texture).
+    pub(crate) fn into_render_image(self) -> Arc<gpui::RenderImage> {
         use image::{Frame, RgbaImage};
 
         let width = self.width;
         let height = self.height;
-        let data = self.core_raster().into_rgba().unwrap_or_default();
+        let mut data = self.core_raster().into_rgba().unwrap_or_default();
+        // GPUI uploads frames as BGRA (its own image loader swaps too); rasters are RGBA.
+        for pixel in data.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
         let image =
             RgbaImage::from_raw(width, height, data).unwrap_or_else(|| RgbaImage::new(1, 1));
-        let render_image = Arc::new(RenderImage::new(vec![Frame::new(image)]));
-
-        img(render_image).into_any_element()
+        Arc::new(gpui::RenderImage::new(vec![Frame::new(image)]))
     }
 }
 
@@ -95,5 +98,25 @@ mod tests {
         };
 
         assert!(raster.validate().is_err());
+    }
+
+    #[test]
+    fn render_images_hold_bgra_pixels_for_either_raster_format() {
+        for (format, pixel) in [("rgba8", [10, 20, 30, 40]), ("bgra8", [30, 20, 10, 40])] {
+            let image = RasterData {
+                width: 1,
+                height: 1,
+                format: format.to_string(),
+                stride: None,
+                data: pixel.to_vec(),
+            }
+            .into_render_image();
+
+            assert_eq!(
+                image.as_bytes(0),
+                Some([30, 20, 10, 40].as_slice()),
+                "{format}"
+            );
+        }
     }
 }

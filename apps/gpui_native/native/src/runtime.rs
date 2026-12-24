@@ -2,7 +2,7 @@ use crate::event::NativeEvent;
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "real-gpui")]
-use crate::{RasterData, WindowCommand};
+use crate::WindowCommand;
 #[cfg(feature = "real-gpui")]
 use futures::channel::mpsc;
 #[cfg(feature = "real-gpui")]
@@ -29,7 +29,7 @@ pub(crate) struct RuntimeState {
     #[cfg(feature = "components")]
     component_host: OnceLock<gpui_components::host::ComponentHost>,
     #[cfg(feature = "real-gpui")]
-    pub(crate) resources: Mutex<HashMap<String, RasterData>>,
+    pub(crate) resources: Mutex<HashMap<String, Arc<crate::gpui::RenderImage>>>,
     #[cfg(feature = "real-gpui")]
     pub(crate) input_values: Mutex<HashMap<String, String>>,
     #[cfg(feature = "real-gpui")]
