@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- Raster images draw with their red and blue channels in the right order.
+- An installed raster resource keeps one GPU texture across frames, and replacing
+  or dropping the resource frees it.
+
 ### Compatibility
 
 - Documented that native Windows windows require an interactive desktop session;

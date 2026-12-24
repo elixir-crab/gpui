@@ -324,19 +324,19 @@ pub(crate) fn render_image_primitive(
     window_id: u64,
 ) -> gpui::AnyElement {
     use gpui::{
-        div, InteractiveElement, IntoElement, ParentElement, Role, StatefulInteractiveElement,
+        div, img, InteractiveElement, IntoElement, ParentElement, Role, StatefulInteractiveElement,
     };
 
     let image = match image {
-        ImageData::Raster(raster) => raster.render(),
+        ImageData::Raster(raster) => img(raster.into_render_image()).into_any_element(),
         ImageData::Ref(resource_id) => {
-            if let Some(raster) = runtime
+            if let Some(render_image) = runtime
                 .resources
                 .lock()
                 .ok()
                 .and_then(|resources| resources.get(&resource_id).cloned())
             {
-                raster.render()
+                img(render_image).into_any_element()
             } else {
                 let _ = push_event(
                     &runtime,
