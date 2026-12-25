@@ -26,6 +26,8 @@ defmodule GPUI.Runtime do
   use GenServer
   use GPUI.Display.FrameAPI
 
+  require Logger
+
   @call_timeout 5_000
   @capture_timeout 30_000
   @event_history_limit 1_000
@@ -216,6 +218,7 @@ defmodule GPUI.Runtime do
       }
 
       schedule_poll(state)
+      GPUI.Inspector.Server.maybe_start(self(), app)
       {:ok, state}
     else
       {:error, reason} -> {:stop, reason}
@@ -318,7 +321,8 @@ defmodule GPUI.Runtime do
             {:reply, {:error, reason}, mark_unsynchronized(state)}
         end
 
-      {:error, reason} ->
+      {:error, reason} = error ->
+        log_update_failure(error)
         {:reply, {:error, reason}, state}
     end
   end
@@ -326,6 +330,7 @@ defmodule GPUI.Runtime do
   def handle_call({:send_view, window_id, message}, _from, state) do
     state.session
     |> GPUI.Session.send_view(window_id, message)
+    |> log_update_failure()
     |> synchronized_snapshot_reply(state)
   end
 
@@ -512,10 +517,45 @@ defmodule GPUI.Runtime do
 
   defp apply_display_events(state, events) do
     case GPUI.Session.dispatch_events(state.session, events) do
-      {:ok, handled, snapshot} -> synchronize_display_events(state, events, handled, snapshot)
-      {:error, reason} -> {:error, reason, state}
+      {:ok, handled, snapshot} ->
+        synchronize_display_events(state, events, handled, snapshot)
+
+      {:error, reason} = error ->
+        log_update_failure(error)
+        {:error, reason, state}
     end
   end
+
+  defp log_update_failure({:error, {:render_failed, reason, stacktrace}} = result) do
+    Logger.error(
+      "GPUI discarded a view update because rendering failed:\n" <>
+        Exception.format(:error, reason, stacktrace)
+    )
+
+    result
+  end
+
+  defp log_update_failure(
+         {:error, {:callback_failed, module, callback, reason, stacktrace}} = result
+       ) do
+    Logger.error(
+      "GPUI discarded a view update because #{inspect(module)}.#{callback} failed:\n" <>
+        Exception.format(:error, reason, stacktrace)
+    )
+
+    result
+  end
+
+  defp log_update_failure({:error, {:invalid_callback_return, module, callback, value}} = result) do
+    Logger.error(
+      "GPUI discarded a view update because #{inspect(module)}.#{callback} returned " <>
+        inspect(value, limit: 5, printable_limit: 200)
+    )
+
+    result
+  end
+
+  defp log_update_failure(result), do: result
 
   defp synchronize_display_events(state, [], handled, _snapshot),
     do: {:ok, handled, record_events(state, handled)}
@@ -540,6 +580,8 @@ defmodule GPUI.Runtime do
   defp record_events(state, []), do: state
 
   defp record_events(state, handled) do
+    for %{error: reason} <- handled, do: log_update_failure({:error, reason})
+
     events = handled |> Enum.reverse(state.events) |> Enum.take(@event_history_limit)
     %{state | events: events}
   end

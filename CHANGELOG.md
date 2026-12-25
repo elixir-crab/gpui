@@ -7,12 +7,17 @@
 - Build against the crates.io releases of GPUI (`gpui-pre` 0.3.16) and
   `gpui-component` 0.13.0 instead of a pinned Zed git revision. Source builds
   no longer fetch the Zed repository and now need Rust 1.100 or newer.
+- Log `Logger.error` in `GPUI.Runtime` whenever a view callback, render, or invalid
+  callback return causes a view update to be discarded (scrubbing masked-input event
+  details in `GPUI.Session`).
+
 ### Fixed
 
 - Standalone `mix rust.fmt`, `rust.check`, `rust.clippy`,
   `rust.headless.clippy`, `rust.core.clippy`, and `rust.test` compile their
   maintainer modules before invoking them and default to the test environment,
   avoiding undefined-module failures and redundant development NIF builds.
+
 ### Added
 
 - Add read-only `GPUI.Inspector` (`runtimes/0`, `windows/1`, `layout/2`, `tree/2`,
@@ -29,6 +34,11 @@
   assertions (`GPUI.Inspector.expect/4` with `screenshot:`, `GPUI.Inspector.Screenshot`)
   backed by offscreen `capture_window` rendering on macOS and Windows (returning a clear
   error on Linux in `gpui-pre` 0.3.16 and in builds without the `inspect` feature).
+- Add the opt-in local inspector endpoint (`GPUI.Inspector.Server`,
+  `GPUI.Inspector.Client`, `GPUI.Inspector.Log`) and `mix gpui.inspect` CLI, enabled only
+  with `GPUI_INSPECT=1` or `config :gpui, inspect: true`, with JSON Schema command `specs`,
+  `capabilities`, `logs`, constant-time token auth, owner-only discovery files, and
+  scrubbed masked-input failures in `GPUI.Session`.
 
 ## 0.2.0 - 2026-09-08
 

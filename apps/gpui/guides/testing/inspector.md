@@ -268,6 +268,88 @@ GPUI_BUILD_FROM_SOURCE=1 mix deps.compile gpui_native --force
 It works on macOS and Windows. GPUI 0.3.16 can't capture a window on Linux. Where capture
 isn't available, `screenshot/3` raises an error that says why.
 
+## Inspecting from outside the app
+
+`GPUI.Inspector.Server` exposes `GPUI.Inspector` over a local loopback TCP endpoint so
+tools outside the running application — including `mix gpui.inspect` and clients built
+on `GPUI.Inspector.Client` — can inspect and drive it.
+
+### Enabling and discovery
+
+The endpoint is **off by default**: nothing listens, no file is written, and no `:logger`
+handler is installed unless you start the app with `GPUI_INSPECT=1` or configure
+`config :gpui, inspect: true`:
+
+```sh
+GPUI_INSPECT=1 mix run --no-halt
+```
+
+When enabled, each `GPUI.Runtime` listens on `127.0.0.1` on an OS-assigned free port and
+writes a discovery JSON file (`port`, a 256-bit random `token`, `app`, `os_pid`, `cwd`,
+and `started_at`) under `<user cache>/gpui/inspect/<os pid>-<n>.json` (or
+`GPUI_INSPECT_FILE` when set). The file is removed when the runtime stops; files left by
+apps that died are removed by the next client.
+
+- **Unix (macOS and Linux)**: the discovery file (`0600`) is created with owner-only
+  permissions from birth and moved into place atomically, and the default directory
+  (`0700`) is verified to be owned by the current user.
+- **Windows**: the default cache directory lives under `%LOCALAPPDATA%`, whose per-user
+  NTFS ACL grants access only to the owning user, `SYSTEM`, and `Administrators`. If you
+  override the location with `GPUI_INSPECT_FILE`, place it in a directory with equivalent
+  per-user ACLs.
+
+### Protocol and security
+
+The wire protocol is one JSON object per line in each direction:
+
+```json
+{"token": "...", "cmd": "find", "args": {"query": "Save"}}
+{"ok": true, "result": [...]}
+```
+
+- Tokens are compared in constant time before `cmd` or `args` are read; a missing or
+  wrong token closes the connection after one generic `"unauthorized"` error.
+- Line length, concurrent connections, and unauthenticated idle time are bounded.
+- Malformed JSON, unknown commands, and unknown arguments return errors without crashing
+  the runtime or creating atoms.
+- Masked input redaction applies to replies, errors, and the `logs` buffer alike:
+  failures while handling (or rendering after) a masked input event strip their arguments
+  and error details before logging.
+- The endpoint runs as the application's OS user, so any client with the token can write
+  files anywhere that user can (for example via `screenshot` `path` or `expect`
+  `screenshot` baselines/`dir`). Keep inspection disabled outside local development and
+  testing, and never share the token or discovery file.
+
+In addition to `GPUI.Inspector`'s read, wait, assert, action, and screenshot commands,
+the endpoint provides:
+
+- `specs` — every supported command with a JSON Schema of its arguments;
+- `capabilities` — what this display supports (`commands`, `layout`, `input`, `os`);
+- `logs` — recent `Logger` entries buffered while inspection is enabled (`since`,
+  `level`).
+
+### Command line (`mix gpui.inspect`)
+
+```sh
+mix gpui.inspect list
+mix gpui.inspect aria_snapshot
+mix gpui.inspect find Save
+mix gpui.inspect fill title-input "Invoice 8"
+printf %s "$PW" | mix gpui.inspect fill password -
+mix gpui.inspect click '{"role":"button","name":"Save"}'
+mix gpui.inspect expect status text "Saved" --exact
+mix gpui.inspect screenshot tmp/screen.png --target summary-card
+mix gpui.inspect logs --level warning
+```
+
+Pass `-` as the text to `fill` or `type` to read from stdin (one trailing newline is
+removed), keeping secrets for masked fields out of shell history and process listings.
+Pass `--json` for machine-readable JSON output on every command (including `list`,
+`aria_snapshot`, `logs`, and errors on stdout with a non-zero exit), `--window ID` to
+target a specific window, and `--app NAME`, `--pid OS_PID`, or `--file PATH` to choose
+among multiple running apps. Commands exit non-zero with a clear error message on
+failure.
+
 ## Frame synchronization and display support
 
 Reads wait for the frame that drew the window's latest tree, so a read right after

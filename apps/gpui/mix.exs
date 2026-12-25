@@ -157,7 +157,15 @@ defmodule GPUI.MixProject do
           GPUI.Remote.Client
         ],
         Testing: [GPUI.Test, GPUI.Test.UI, GPUI.Test.Display],
-        Inspection: [GPUI.Inspector, GPUI.Inspector.Locator, GPUI.Inspector.Screenshot]
+        Inspection: [
+          GPUI.Inspector,
+          GPUI.Inspector.Locator,
+          GPUI.Inspector.Screenshot,
+          GPUI.Inspector.Server,
+          GPUI.Inspector.Client,
+          GPUI.Inspector.Log,
+          Mix.Tasks.Gpui.Inspect
+        ]
       ]
     ]
   end
@@ -227,6 +235,10 @@ defmodule GPUI.MixProject do
       GPUI.Inspector,
       GPUI.Inspector.Locator,
       GPUI.Inspector.Screenshot,
+      GPUI.Inspector.Server,
+      GPUI.Inspector.Client,
+      GPUI.Inspector.Log,
+      Mix.Tasks.Gpui.Inspect,
       Mix.Tasks.Gpui.Release.Check
     ]
   end

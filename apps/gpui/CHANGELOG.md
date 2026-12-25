@@ -10,6 +10,13 @@
 - Resolve Windows 8.3 short paths (such as `RUNNER~1` in `TEMP`) to their long
   names in `GPUI.Dev.Reload` before starting the file watcher so file change
   events match watched paths and trigger reloads.
+
+### Changed
+
+- Log `Logger.error` in `GPUI.Runtime` whenever a view callback, render, or invalid
+  callback return causes a view update to be discarded (scrubbing masked-input event
+  details in `GPUI.Session`).
+
 ### Added
 
 - Add read-only `GPUI.Inspector` (`runtimes/0`, `windows/1`, `layout/2`, `tree/2`,
@@ -25,6 +32,10 @@
 - Add `GPUI.Inspector.screenshot/3`, `GPUI.Inspector.Screenshot` (`compare/3`,
   `baseline_path/3`, `platform/0`, `expect/4` with `screenshot:`), and optional
   `c:GPUI.Display.capture_window/3` and `GPUI.Runtime.capture_window/3` callbacks.
+- Add `GPUI.Inspector.Server`, `GPUI.Inspector.Client`, `GPUI.Inspector.Log`, and
+  `mix gpui.inspect` for driving an opt-in running app (`GPUI_INSPECT=1` or
+  `config :gpui, inspect: true`) over loopback TCP, and scrub masked-input failure
+  details in `GPUI.Session` so secrets never reach logs or inspector errors.
 
 ## 0.2.0-rc.1 - 2026-09-02
 
