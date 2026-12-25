@@ -88,6 +88,33 @@ defmodule GPUI.Native.InteractivityE2ETest do
     assert Process.alive?(runtime)
   end
 
+  test "the primary modifier selects all, copies and pastes in a text input", %{desktop: desktop} do
+    title = "GPUI Input Shortcuts E2E #{System.unique_integer([:positive])}"
+    runtime = start_runtime!(desktop, app: InteractiveApp, args: %{title: title})
+    :ok = GPUI.Runtime.subscribe(runtime)
+    window = Desktop.window!(desktop, title)
+    Desktop.await_frame!(desktop, runtime, 1, window)
+    Desktop.click!(desktop, window, at: {40, 104})
+
+    Desktop.type!(desktop, window, "one")
+    assert_primary(runtime, "one")
+    Desktop.press!(desktop, window, "primary+a")
+    Desktop.press!(desktop, window, "primary+c")
+    Desktop.type!(desktop, window, "two")
+    assert_primary(runtime, "two")
+    Desktop.press!(desktop, window, "primary+v")
+    assert_primary(runtime, "twoone")
+    assert %{command_conflicts: 0} = assigns(runtime)
+  end
+
+  defp assert_primary(runtime, value) do
+    assert_receive {:gpui, ^runtime,
+                    %GPUI.Runtime.Update{
+                      snapshot: %{windows: [%{root: %{assigns: %{primary: ^value}}}]}
+                    }},
+                   3_000
+  end
+
   defp assigns(runtime) do
     %{windows: [%{root: %{assigns: assigns}}]} = GPUI.Runtime.snapshot!(runtime)
     assigns
