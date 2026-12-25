@@ -38,6 +38,9 @@
   details in `GPUI.Session` so secrets never reach logs or inspector errors.
 - Run an app without showing its windows: `GPUI_HEADLESS=1`, `config :gpui, headless: true`
   or `display_opts: [headless: true]`. `GPUI.Inspector` reads and drives it as usual.
+- Record and replay UI flows (`GPUI.Inspector.Flow`, `record_start`, `record_stop`, and
+  `run_flow` on `GPUI.Inspector.Server` and `mix gpui.inspect`), keeping masked input
+  values out of flow files by reading `GPUI_SECRET_<ID>` from the environment on replay.
 
 ## 0.2.0-rc.1 - 2026-09-02
 

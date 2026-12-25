@@ -6,9 +6,6 @@ defmodule GPUI.DevServer.Tools do
   alias GPUI.DevServer.{Apps, Launcher}
   alias GPUI.Inspector.Client
 
-  @default_reply_timeout 120_000
-  @reply_timeout_headroom 15_000
-
   @app_arg %{
     "type" => "string",
     "description" =>
@@ -133,13 +130,13 @@ defmodule GPUI.DevServer.Tools do
 
   @doc """
   Client reply timeout in ms for an inspector tool call: exceeds both the default client
-  wait and any `timeout` argument carried by the tool call itself.
+  wait and any `timeout` or `run_flow` duration carried by the call itself.
   """
   @spec reply_timeout(map()) :: pos_integer()
-  def reply_timeout(%{"timeout" => timeout}) when is_integer(timeout) and timeout > 0,
-    do: max(@default_reply_timeout, timeout + @reply_timeout_headroom)
+  def reply_timeout(args), do: Client.reply_timeout("", args)
 
-  def reply_timeout(_args), do: @default_reply_timeout
+  @spec reply_timeout(String.t(), map()) :: pos_integer()
+  def reply_timeout(name, args), do: Client.reply_timeout(name, args)
 
   defp specs do
     with {:ok, endpoint} <- Apps.endpoint(nil),
@@ -181,7 +178,7 @@ defmodule GPUI.DevServer.Tools do
     with {:ok, app, args} <- pop_app(args) do
       case Apps.endpoint(app) do
         {:ok, endpoint} ->
-          case Client.request(endpoint, name, args, reply_timeout(args)) do
+          case Client.request(endpoint, name, args, reply_timeout(name, args)) do
             {:error, "unknown command" <> _} -> :unknown
             reply -> result(reply)
           end

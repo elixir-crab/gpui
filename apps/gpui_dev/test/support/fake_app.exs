@@ -109,6 +109,51 @@ defmodule FakeApp do
     }
   end
 
+  def reply(%{"token" => token, "cmd" => "run_flow", "args" => args}, token) do
+    steps = args["steps"] || []
+    if Enum.any?(steps, &(&1["args"]["target"] == "fake-crash")), do: System.halt(3)
+
+    if order_file = System.get_env("FAKE_APP_ORDER_FILE") do
+      File.write!(order_file, "#{System.pid()}:#{args["name"]}\n", [:append])
+    end
+
+    failed =
+      steps
+      |> Enum.with_index(1)
+      |> Enum.find_value(fn {step, index} ->
+        case step["args"] do
+          %{"target" => "fake-fail"} ->
+            %{
+              index: index,
+              cmd: step["cmd"],
+              args: step["args"],
+              error: "fake failure <with & \"special\" \x00 chars>"
+            }
+
+          _ok ->
+            nil
+        end
+      end)
+
+    findings =
+      if Enum.any?(steps, &(&1["args"]["target"] == "fake-warn")),
+        do: [%{level: "warning", message: "1 warning logged during the flow, first: heads up"}],
+        else: []
+
+    %{
+      ok: true,
+      result: %{
+        name: args["name"],
+        passed: failed == nil,
+        steps: length(steps),
+        executed: if(failed, do: failed.index, else: length(steps)),
+        failed: failed,
+        health: %{checked: true, findings: findings},
+        duration_ms: 4
+      }
+    }
+  end
+
   def reply(_request, _token), do: %{ok: false, error: "unknown command"}
 
   def accept(socket, token) do

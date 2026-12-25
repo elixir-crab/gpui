@@ -88,8 +88,28 @@ App tools in `tools/list` come from the most recently started app's `specs` comm
 `windows`, `layout`, `tree`, `find`, `at`, `aria_snapshot`, `assigns`, `events`, `logs`,
 `capabilities`, `wait_for`, `expect`, `screenshot`, `click`, `dblclick`, `hover`, `move`,
 `down`, `up`, `drag`, `scroll`, `scroll_to`, `press`, `type`, `fill`, `clear`, `check`,
-`uncheck`, `select_option`, `focus`, and `blur`. Every app tool accepts an optional `app`
-handle; the most recently started app is the default.
+`uncheck`, `select_option`, `focus`, `blur`, `record_start`, `record_stop`, and
+`run_flow`. Every app tool accepts an optional `app` handle; the most recently started
+app is the default.
+
+## Smoke tests (`mix gpui.smoke`)
+
+Replay recorded flow files (`GPUI.Inspector.Flow`) against your app:
+
+```sh
+mix gpui.smoke
+mix gpui.smoke smoke/save_profile.json --headless
+mix gpui.smoke flows/ --command "mix run --no-halt priv/app.exs" --junit _build/smoke.xml
+```
+
+Paths may be `.json` files or directories (default: `smoke/*.json`). Every flow in a run
+shares the single launched app instance, in name order. If the app exits mid-run,
+remaining flows fail immediately with that exit reason rather than timing out.
+
+Options: `--command CMD`, `--cwd DIR`, `--env K=V` (repeatable), `--headless`,
+`--timeout MS`, `--step-timeout MS`, `--junit PATH`, and `--fail-fast`. Masked input
+steps (`"secret": "<id>"`) read `GPUI_SECRET_<ID>` from the environment. The task always
+stops the launched app when it finishes and exits non-zero if any flow failed.
 
 ## Security
 

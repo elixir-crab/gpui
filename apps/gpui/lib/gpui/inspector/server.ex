@@ -42,10 +42,13 @@ defmodule GPUI.Inspector.Server do
   require Logger
 
   alias GPUI.Inspector
-  alias GPUI.Inspector.Log
+  alias GPUI.Inspector.{Flow, Log}
 
   @max_line_bytes 262_144
   @max_connections 32
+  # Few enough that a recording usually fits back into one `run_flow` request.
+  @max_recorded_steps 1_000
+  @flow_step_timeout_ms 60_000
   @auth_timeout_ms 5_000
   @idle_timeout_ms 60_000
 
@@ -523,11 +526,64 @@ defmodule GPUI.Inspector.Server do
       name: "specs",
       description: "Every command the endpoint serves with a JSON Schema of its arguments.",
       args: %{}
+    },
+    %{
+      name: "record_start",
+      description:
+        "Start recording acting and checking commands from any client of this endpoint into a flow (only one recording at a time, bounded to 1,000 steps).",
+      args: %{
+        "name" => %{
+          "type" => "string",
+          "description" => "Flow name (default \"recorded\")."
+        }
+      }
+    },
+    %{
+      name: "record_stop",
+      description:
+        "Stop the active recording and return the recorded flow (with masked inputs stored as secret placeholders). When path is given, also write the flow JSON there.",
+      args: %{
+        "path" => %{
+          "type" => "string",
+          "description" => "Optional file path to write the recorded flow JSON to."
+        }
+      }
+    },
+    %{
+      name: "run_flow",
+      description:
+        "Replay a flow's steps in order, stopping at the first failure and checking runtime health and logged errors. Steps are not recorded. Masked placeholders read GPUI_SECRET_<ID> from the app's environment.",
+      args: %{
+        "name" => %{
+          "type" => "string",
+          "description" => "Flow name for the report (default \"flow\")."
+        },
+        "steps" => %{
+          "type" => "array",
+          "description" => "Non-empty list of {\"cmd\": ..., \"args\": {...}} steps to replay."
+        },
+        "step_timeout" => %{
+          "type" => "integer",
+          "minimum" => 1,
+          "description" => "Maximum milliseconds per step (default 60000)."
+        },
+        "health" => %{
+          "type" => "boolean",
+          "description" =>
+            "Check runtime health and logged errors around the flow (default true)."
+        }
+      },
+      required: ["steps"]
     }
   ]
 
   @commands Enum.map(@specs, & &1.name)
   @spec_by_name Map.new(@specs, &{&1.name, &1})
+
+  @doc false
+  @spec spec_for(String.t()) :: map() | nil
+  def spec_for(cmd) when is_binary(cmd), do: Map.get(@spec_by_name, cmd)
+  def spec_for(_other), do: nil
 
   @doc "Starts an endpoint for `runtime` when inspection is turned on; otherwise nothing."
   @spec maybe_start(pid(), module()) :: :ok
@@ -605,6 +661,7 @@ defmodule GPUI.Inspector.Server do
     limits = %{
       max_line_bytes: Keyword.get(opts, :max_line_bytes, @max_line_bytes),
       max_connections: Keyword.get(opts, :max_connections, @max_connections),
+      max_recorded_steps: Keyword.get(opts, :max_recorded_steps, @max_recorded_steps),
       auth_timeout_ms: Keyword.get(opts, :auth_timeout_ms, @auth_timeout_ms),
       idle_timeout_ms: Keyword.get(opts, :idle_timeout_ms, @idle_timeout_ms)
     }
@@ -625,7 +682,9 @@ defmodule GPUI.Inspector.Server do
        token_hash: token_hash,
        file: file,
        limits: limits,
-       clients: MapSet.new()
+       clients: MapSet.new(),
+       recording: nil,
+       flow: nil
      }}
   end
 
@@ -635,18 +694,71 @@ defmodule GPUI.Inspector.Server do
       {:reply, :full, state}
     else
       %{runtime: runtime, token_hash: token_hash, limits: limits} = state
-      pid = spawn(fn -> serve(client, runtime, token_hash, limits, false) end)
+      server = self()
+      pid = spawn(fn -> serve(server, client, runtime, token_hash, limits, false) end)
       ref = Process.monitor(pid)
       {:reply, {:ok, pid}, %{state | clients: MapSet.put(state.clients, ref)}}
     end
+  end
+
+  # One flow at a time: two would mix their input in the same windows.
+  def handle_call(:flow_start, {pid, _tag}, %{flow: nil} = state),
+    do: {:reply, :ok, %{state | flow: pid}}
+
+  def handle_call(:flow_start, _from, state),
+    do: {:reply, {:error, "a flow is already running"}, state}
+
+  def handle_call(:flow_done, _from, state), do: {:reply, :ok, %{state | flow: nil}}
+
+  def handle_call(:recording, _from, state),
+    do: {:reply, state.recording && state.recording.id, state}
+
+  def handle_call({:record_start, name}, _from, %{recording: nil} = state) do
+    recording = %{
+      id: make_ref(),
+      name: name,
+      steps: [],
+      count: 0,
+      limit: state.limits.max_recorded_steps,
+      max_bytes: state.limits.max_line_bytes,
+      dropped: 0
+    }
+
+    {:reply, {:ok, %{recording: true, name: name, limit: recording.limit}},
+     %{state | recording: recording}}
+  end
+
+  def handle_call({:record_start, _name}, _from, state),
+    do: {:reply, {:error, "a recording is already in progress"}, state}
+
+  def handle_call({:record_step, id, step}, _from, %{recording: %{id: id} = rec} = state) do
+    recording =
+      if rec.count < rec.limit,
+        do: %{rec | steps: [step | rec.steps], count: rec.count + 1},
+        else: %{rec | dropped: rec.dropped + 1}
+
+    {:reply, :ok, %{state | recording: recording}}
+  end
+
+  # The recording this step began under was stopped before it finished.
+  def handle_call({:record_step, _id, _step}, _from, state), do: {:reply, :ok, state}
+
+  def handle_call(:record_stop, _from, %{recording: nil} = state),
+    do: {:reply, {:error, "no recording in progress"}, state}
+
+  def handle_call(:record_stop, _from, %{recording: rec} = state) do
+    flow = %{"name" => rec.name, "steps" => Enum.reverse(rec.steps)}
+    {:reply, {:ok, flow, rec}, %{state | recording: nil}}
   end
 
   @impl GenServer
   def handle_info({:DOWN, ref, :process, _runtime, _reason}, %{runtime_ref: ref} = state),
     do: {:stop, :normal, state}
 
-  def handle_info({:DOWN, ref, :process, _client, _reason}, state),
-    do: {:noreply, %{state | clients: MapSet.delete(state.clients, ref)}}
+  def handle_info({:DOWN, ref, :process, client, _reason}, state) do
+    flow = if state.flow != client, do: state.flow
+    {:noreply, %{state | clients: MapSet.delete(state.clients, ref), flow: flow}}
+  end
 
   def handle_info({:EXIT, pid, _reason}, %{acceptor: pid} = state),
     do: {:stop, :normal, state}
@@ -784,7 +896,7 @@ defmodule GPUI.Inspector.Server do
     end
   end
 
-  defp serve(client, runtime, token_hash, limits, authenticated?) do
+  defp serve(server, client, runtime, token_hash, limits, authenticated?) do
     unless authenticated? do
       receive do
         :ready -> :ok
@@ -800,10 +912,10 @@ defmodule GPUI.Inspector.Server do
 
     case recv_line(client, [], 0, deadline, limits.max_line_bytes) do
       {:ok, line} ->
-        case handle_line(line, runtime, token_hash, authenticated?) do
+        case handle_line(server, line, runtime, token_hash, authenticated?) do
           {:ok, reply} ->
             _ = :gen_tcp.send(client, [JSON.encode!(reply), "\n"])
-            serve(client, runtime, token_hash, limits, true)
+            serve(server, client, runtime, token_hash, limits, true)
 
           {:close, reply} ->
             _ = :gen_tcp.send(client, [JSON.encode!(reply), "\n"])
@@ -843,11 +955,11 @@ defmodule GPUI.Inspector.Server do
   end
 
   # The token is verified in constant time before inspecting `cmd` or `args`.
-  defp handle_line(line, runtime, token_hash, authenticated?) do
+  defp handle_line(server, line, runtime, token_hash, authenticated?) do
     case JSON.decode(line) do
       {:ok, %{} = request} ->
         if valid_token?(request["token"], token_hash) do
-          {:ok, run_request(runtime, request)}
+          {:ok, run_request(server, runtime, request)}
         else
           {:close, %{ok: false, error: "unauthorized"}}
         end
@@ -863,14 +975,176 @@ defmodule GPUI.Inspector.Server do
 
   defp valid_token?(_other, _token_hash), do: false
 
-  defp run_request(runtime, request) do
+  defp run_request(server, runtime, request) do
     cmd = request["cmd"]
     args = request["args"]
-    result = run(runtime, cmd, args)
+    result = execute_request(server, runtime, cmd, args)
     %{ok: true, result: reply(cmd, result)}
   catch
     # Any failure is returned to the client without crashing the runtime or server.
     kind, reason -> %{ok: false, error: error_message(kind, reason, __STACKTRACE__)}
+  end
+
+  defp execute_request(server, runtime, cmd, raw_args) do
+    spec = fetch_spec!(cmd)
+    args = normalize_args!(raw_args)
+    validate_args!(cmd, spec, args)
+
+    case cmd do
+      "record_start" ->
+        start_recording!(server, args)
+
+      "record_stop" ->
+        stop_recording!(server, args)
+
+      "run_flow" ->
+        run_only_flow!(server, runtime, args)
+
+      _other ->
+        run_and_record(server, runtime, cmd, args)
+    end
+  end
+
+  defp run_and_record(server, runtime, cmd, args) do
+    recording = if Flow.recordable?(cmd), do: GenServer.call(server, :recording)
+    pre_masking = if recording, do: check_secret_masking(runtime, cmd, args), else: :plain
+    result = dispatch(runtime, cmd, args)
+
+    if recording do
+      recorded_args = recorded_step_args(cmd, args, pre_masking, result)
+      GenServer.call(server, {:record_step, recording, %{"cmd" => cmd, "args" => recorded_args}})
+    end
+
+    result
+  end
+
+  defp check_secret_masking(runtime, cmd, args) do
+    if Flow.secret_capable?(cmd, args) do
+      target = Flow.secret_target(cmd, args)
+      Inspector.recording_masking(runtime, target, opts(args, [:window]))
+    else
+      :plain
+    end
+  end
+
+  defp recorded_step_args(cmd, args, pre_masking, result) do
+    masked_result? = is_map(result) and result[:masked] == true
+
+    if Flow.secret_capable?(cmd, args) and (pre_masking != :plain or masked_result?) do
+      id =
+        case pre_masking do
+          {:masked, element_id} -> element_id
+          _unknown_or_plain -> nil
+        end
+
+      key = Flow.secret_key(id, Flow.secret_target(cmd, args))
+      Flow.redact_step_args(cmd, args, key)
+    else
+      args
+    end
+  end
+
+  defp start_recording!(server, args) do
+    name =
+      case Map.get(args, "name", "recorded") do
+        <<_, _::binary>> = value -> value
+        other -> raise ArgumentError, "name must be a non-empty string; got #{inspect(other)}"
+      end
+
+    case GenServer.call(server, {:record_start, name}) do
+      {:ok, info} -> info
+      {:error, message} -> raise ArgumentError, message
+    end
+  end
+
+  defp stop_recording!(server, args) do
+    path =
+      case Map.get(args, "path") do
+        nil -> nil
+        <<_, _::binary>> = value -> Path.expand(value)
+        other -> raise ArgumentError, "path must be a non-empty string; got #{inspect(other)}"
+      end
+
+    case GenServer.call(server, :record_stop) do
+      {:ok, flow, rec} ->
+        if path, do: Flow.write!(path, flow)
+        warnings = recording_warnings(flow["steps"], rec)
+
+        %{name: flow["name"], steps: flow["steps"], count: rec.count}
+        |> then(&if(path, do: Map.put(&1, :path, path), else: &1))
+        |> then(&if(rec.dropped > 0, do: Map.put(&1, :truncated, true), else: &1))
+        |> then(&if(warnings != [], do: Map.put(&1, :warnings, warnings), else: &1))
+
+      {:error, message} ->
+        raise ArgumentError, message
+    end
+  end
+
+  defp recording_warnings(steps, rec) do
+    limit_warning =
+      if rec.dropped > 0 do
+        [
+          "recording reached the #{rec.limit}-step limit; #{rec.dropped} later step(s) were not recorded"
+        ]
+      else
+        []
+      end
+
+    limit_warning ++ size_warning(steps, rec) ++ Flow.recording_warnings(steps)
+  end
+
+  # `run_flow` sends the steps in one request, with the token and the flow's name.
+  defp size_warning(steps, rec) do
+    size = byte_size(JSON.encode!(steps)) + byte_size(rec.name) + 1_024
+
+    if size > rec.max_bytes,
+      do: ["the flow is too long to replay in one run_flow; split it into shorter flows"],
+      else: []
+  end
+
+  defp run_only_flow!(server, runtime, args) do
+    case GenServer.call(server, :flow_start) do
+      :ok ->
+        try do
+          run_flow!(runtime, args)
+        after
+          GenServer.call(server, :flow_done)
+        end
+
+      {:error, message} ->
+        raise ArgumentError, message
+    end
+  end
+
+  defp run_flow!(runtime, args) do
+    name = Map.get(args, "name", "flow")
+    flow_input = %{"name" => name, "steps" => args["steps"]}
+
+    flow =
+      case Flow.parse(flow_input, "flow") do
+        {:ok, parsed} -> parsed
+        {:error, message} -> raise ArgumentError, message
+      end
+
+    step_timeout =
+      case Map.get(args, "step_timeout") do
+        nil ->
+          @flow_step_timeout_ms
+
+        ms when is_integer(ms) and ms > 0 ->
+          ms
+
+        other ->
+          raise ArgumentError, "step_timeout must be a positive integer; got #{inspect(other)}"
+      end
+
+    health? =
+      case Map.get(args, "health", true) do
+        flag when is_boolean(flag) -> flag
+        other -> raise ArgumentError, "health must be a boolean; got #{inspect(other)}"
+      end
+
+    Flow.run(runtime, flow, step_timeout: step_timeout, health: health?)
   end
 
   @doc false
@@ -1069,6 +1343,10 @@ defmodule GPUI.Inspector.Server do
 
   defp dispatch(runtime, "capabilities", _args), do: capabilities(runtime)
   defp dispatch(_runtime, "specs", _args), do: specs()
+  defp dispatch(runtime, "run_flow", args), do: run_flow!(runtime, args)
+
+  defp dispatch(_runtime, cmd, _args) when cmd in ~w(record_start record_stop),
+    do: raise(ArgumentError, "#{cmd} requires a running GPUI.Inspector.Server endpoint")
 
   defp dispatch(runtime, cmd, args) do
     {fun, opt_keys} = Map.fetch!(@simple_target_actions, cmd)
@@ -1093,27 +1371,29 @@ defmodule GPUI.Inspector.Server do
     for key <- keys, value = args[Atom.to_string(key)], value != nil, do: {key, value}
   end
 
-  defp error_message(:error, reason, stacktrace),
+  @doc false
+  def error_message(:error, reason, stacktrace),
     do: Exception.message(Exception.normalize(:error, reason, stacktrace))
 
   # Never inspect call arguments on an exit: a `GenServer.call` timeout while typing into
   # a masked input carries the keystroke in its `{mod, fun, args}` MFA tuple.
-  defp error_message(:exit, {reason, {_mod, _fun, _args}}, _stacktrace) when is_atom(reason),
+  def error_message(:exit, {reason, {_mod, _fun, _args}}, _stacktrace) when is_atom(reason),
     do: "the application didn't answer: #{inspect(reason)}"
 
-  defp error_message(:exit, reason, _stacktrace) when is_atom(reason),
+  def error_message(:exit, reason, _stacktrace) when is_atom(reason),
     do: "the application didn't answer: #{inspect(reason)}"
 
-  defp error_message(:exit, _reason, _stacktrace),
+  def error_message(:exit, _reason, _stacktrace),
     do: "the application didn't answer"
 
-  defp error_message(:throw, value, _stacktrace), do: "uncaught throw: #{inspect(value)}"
+  def error_message(:throw, value, _stacktrace), do: "uncaught throw: #{inspect(value)}"
 
-  # A screenshot's base64 PNG and an aria_snapshot outline travel whole, never elided.
+  # A screenshot's base64 PNG, an aria_snapshot outline, and a recorded flow travel whole.
   defp reply("screenshot", %{png: png} = shot),
     do: shot |> Map.delete(:png) |> jsonable() |> Map.put(:png, png)
 
   defp reply("aria_snapshot", %{snapshot: snapshot}), do: %{snapshot: snapshot}
+  defp reply("record_stop", flow), do: flow
   defp reply(_cmd, result), do: jsonable(result)
 
   @calendar_types [DateTime, NaiveDateTime, Date, Time]

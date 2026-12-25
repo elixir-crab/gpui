@@ -334,8 +334,12 @@ defmodule GPUI.Inspector.Locator do
   # a part of it (between `-`, `_`, `:` or `.`) is a long hex string (`426aec76…`, a UUID's),
   # ten or more digits, or ten or more letters and digits mixed like random base64
   # (`k3J9xQ2mZ8`). `row-12`, `page_2` and `saveButton` don't.
-  defp generated_id?(id),
+  @doc false
+  @spec generated_id?(term()) :: boolean()
+  def generated_id?(id) when is_binary(id),
     do: id |> String.trim_leading("#") |> String.split(@id_separators) |> Enum.any?(&random?/1)
+
+  def generated_id?(_other), do: false
 
   defp random?(part) do
     cond do

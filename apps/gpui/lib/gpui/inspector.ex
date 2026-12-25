@@ -752,6 +752,19 @@ defmodule GPUI.Inspector do
       :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
+  @doc false
+  # Lets go of the mouse button a failed or stopped flow step may have left held.
+  @spec release_held(GenServer.server(), keyword()) :: :ok
+  def release_held(runtime, opts) do
+    _ = release_outside(runtime, window_id(runtime, opts))
+    :ok
+  rescue
+    # No such window: nothing is held in it.
+    ArgumentError -> :ok
+  catch
+    :exit, _reason -> :ok
+  end
+
   defp release_outside(runtime, window_id) do
     for kind <- ["move", "up"],
         do: Runtime.inject_input(runtime, window_id, %{kind: kind, x: -1, y: -1, button: "left"})
@@ -1893,10 +1906,18 @@ defmodule GPUI.Inspector do
     %{path: path, width: width, height: height, scale: scale}
   end
 
-  # Whether `keystroke` produces text rather than being a navigation, submit, F key or
-  # non-Alt Ctrl/Cmd shortcut.
-  defp text_producing_key?(keystroke) when is_binary(keystroke) do
-    {mods, key} = split_keystroke(keystroke)
+  @doc false
+  @spec text_producing_key?(String.t(), [String.t()]) :: boolean()
+  def text_producing_key?(keystroke, modifiers \\ [])
+
+  def text_producing_key?(keystroke, modifiers)
+      when is_binary(keystroke) and is_list(modifiers) do
+    full =
+      if modifiers == [],
+        do: keystroke,
+        else: keystroke(modifiers, keystroke)
+
+    {mods, key} = split_keystroke(full)
     key = String.downcase(key)
     alt? = "alt" in mods
 
@@ -1905,6 +1926,8 @@ defmodule GPUI.Inspector do
 
     key != "" and (alt? or (not shortcut? and key not in @non_text_keys and not f_key?(key)))
   end
+
+  def text_producing_key?(_keystroke, _modifiers), do: false
 
   defp split_keystroke(keystroke), do: do_split_keystroke(keystroke, [])
 
@@ -1928,6 +1951,48 @@ defmodule GPUI.Inspector do
 
   defp f_key?("f" <> rest), do: match?({n, ""} when n in 1..24, Integer.parse(rest))
   defp f_key?(_key), do: false
+
+  @doc false
+  # Classifies whether `target` (or the focused element when `nil`) is masked in the
+  # current drawn frame: `:plain`, `{:masked, element_id}`, or `{:unknown, nil}` (fails
+  # closed when the drawn model or target cannot be read).
+  @spec recording_masking(GenServer.server(), term(), keyword()) ::
+          :plain | {:masked, String.t() | nil} | {:unknown, nil}
+  def recording_masking(runtime, target, opts \\ []) do
+    window_id = window_id(runtime, opts)
+
+    case safe_model(runtime, window_id, @masking_read_ms) do
+      {:ok, model} -> classify_masking(model, target)
+      :error -> {:unknown, nil}
+    end
+  catch
+    _kind, _reason -> {:unknown, nil}
+  end
+
+  defp classify_masking(model, nil) do
+    case focused_element(model) do
+      %{masked: true, id: id} -> {:masked, id}
+      %{} -> :plain
+      nil -> if model.focus, do: {:unknown, nil}, else: :plain
+    end
+  end
+
+  defp classify_masking(model, target) do
+    case Locator.one(model, target) do
+      {:ok, %{masked: true, id: id}} -> {:masked, id}
+      {:ok, %{}} -> :plain
+      {:point, point} -> classify_point_masking(model, point)
+      {:error, _missing} -> {:unknown, nil}
+    end
+  end
+
+  defp classify_point_masking(model, point) do
+    case Model.stack(model, point) do
+      [%{masked: true, id: id} | _] -> {:masked, id}
+      [%{} | _] -> :plain
+      [] -> {:unknown, nil}
+    end
+  end
 
   defp element_masking_value(%{masked: true}), do: :masked
   defp element_masking_value(_element), do: :plain

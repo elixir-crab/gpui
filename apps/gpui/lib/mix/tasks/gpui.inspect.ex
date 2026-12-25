@@ -44,6 +44,12 @@ defmodule Mix.Tasks.Gpui.Inspect do
       mix gpui.inspect select_option TARGET OPTION [--force]
       mix gpui.inspect blur
 
+  ## Recording and replaying flows
+
+      mix gpui.inspect record_start [NAME]
+      mix gpui.inspect record_stop [PATH]
+      mix gpui.inspect run_flow PATH [--step-timeout MS]
+
   Pass `-` as `TEXT` to `fill` or `type` to read from stdin (one trailing newline is
   removed), keeping secrets for masked fields out of shell history and process listings:
 
@@ -60,7 +66,7 @@ defmodule Mix.Tasks.Gpui.Inspect do
 
   use Mix.Task
 
-  alias GPUI.Inspector.{Client, Server}
+  alias GPUI.Inspector.{Client, Flow, Server}
 
   @switches [
     window: :integer,
@@ -84,6 +90,7 @@ defmodule Mix.Tasks.Gpui.Inspect do
     exact: :boolean,
     force: :boolean,
     timeout: :integer,
+    step_timeout: :integer,
     since: :integer,
     level: :string,
     mask: :keep,
@@ -140,7 +147,20 @@ defmodule Mix.Tasks.Gpui.Inspect do
     args = build_args(cmd, rest, opts)
     result = request!(endpoint, cmd, args)
     print_result(result, cmd, opts)
+    check_flow!(cmd, result, opts)
   end
+
+  # With --json the report just printed is the whole output.
+  defp check_flow!("run_flow", %{"passed" => false} = report, opts) do
+    if opts[:json], do: exit({:shutdown, 1})
+
+    case report["failed"] do
+      %{"index" => index, "cmd" => cmd} -> Mix.raise("the flow failed at step #{index} (#{cmd})")
+      nil -> Mix.raise("the flow failed its health check")
+    end
+  end
+
+  defp check_flow!(_cmd, _result, _opts), do: :ok
 
   defp build_args(cmd, rest, opts) do
     cmd
@@ -253,6 +273,25 @@ defmodule Mix.Tasks.Gpui.Inspect do
   defp command_args("events", [n], _opts), do: %{limit: integer!(n, "events limit")}
 
   defp command_args("logs", [], opts), do: %{since: opts[:since], level: opts[:level]}
+
+  defp command_args("record_start", [], _opts), do: %{}
+  defp command_args("record_start", [name], _opts), do: %{name: name}
+  defp command_args("record_stop", [], _opts), do: %{}
+  defp command_args("record_stop", [path], _opts), do: %{path: Path.expand(path)}
+
+  defp command_args("run_flow", [path], opts) do
+    case Flow.load(path) do
+      {:ok, flow} ->
+        %{
+          name: flow.name,
+          steps: Enum.map(flow.steps, &%{"cmd" => &1.cmd, "args" => &1.args}),
+          step_timeout: opts[:step_timeout]
+        }
+
+      {:error, message} ->
+        Mix.raise(message)
+    end
+  end
 
   defp command_args(cmd, [], _opts) when cmd in @no_arg_commands, do: %{}
 

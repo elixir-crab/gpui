@@ -84,5 +84,5 @@ defmodule GPUI.DevServer.MixProject do
   end
 
   defp documented_module?(module, _metadata),
-    do: module in [GPUI.DevServer, Mix.Tasks.Gpui.Server]
+    do: module in [GPUI.DevServer, Mix.Tasks.Gpui.Server, Mix.Tasks.Gpui.Smoke]
 end

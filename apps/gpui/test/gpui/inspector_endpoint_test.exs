@@ -623,9 +623,12 @@ defmodule GPUI.InspectorEndpointTest do
     assert "logs" in names
     assert "capabilities" in names
     assert "specs" in names
+    assert "record_start" in names
+    assert "record_stop" in names
+    assert "run_flow" in names
 
     for forbidden <-
-          ~w(eval reload trace_start record_start run_flow stub clock appearance clipboard os_a11y a11y_audit) do
+          ~w(eval reload trace_start stub clock appearance clipboard os_a11y a11y_audit) do
       refute forbidden in names
     end
 

@@ -398,3 +398,41 @@ GPUI_HEADLESS=1 GPUI_INSPECT=1 mix run --no-halt
   controls that dismiss only on blur stay open until closed with Escape or a click.
 - **Linux**: headless mode needs no X11 or Wayland display server, and (as in windowed
   mode) `screenshot/3` is unavailable on Linux.
+
+## Recorded flows
+
+You can record what an agent or `mix gpui.inspect` does to a running app, save it as a
+JSON flow (`GPUI.Inspector.Flow`), and replay it later as a smoke test:
+
+```sh
+mix gpui.inspect record_start "save profile"
+mix gpui.inspect fill display-name "Grace Hopper"
+mix gpui.inspect click '{"role":"button","name":"Save"}'
+mix gpui.inspect expect status text "Saved" --exact
+mix gpui.inspect record_stop smoke/save_profile.json
+```
+
+- **What is recorded**: acting and checking commands (`click`, `fill`, `type`, `press`,
+  `expect`, `wait_for`, ...) from any client of the endpoint that succeed, in the order
+  they finish (up to 1,000 steps; hitting the limit is reported rather than dropped
+  quietly). Read-only commands (`find`, `layout`, `tree`, `screenshot`, `logs`, ...) and
+  steps replayed by `run_flow` are not recorded. Only one recording and one replay run at
+  a time. A recording ends when the app stops, and leaves out a command still running at
+  `record_stop`.
+- **Targets**: targets are kept as sent. If a recorded target uses an ID that looks
+  generated (such as a random hex or timestamp suffix), `record_stop` includes a warning
+  suggesting a stable ID or role/name selector.
+- **Masked inputs**: text entered into a masked `GPUI.UI.input/1` (`fill`, `type`,
+  character `press`, or `expect` `value`) is never written to the flow file or returned
+  by `record_stop`. Instead the step stores `"secret": "<element id>"`. A single key can't
+  be replayed that way, so `record_stop` warns about it: use `fill` for masked inputs.
+  Replay reads `GPUI_SECRET_<ID>` from the app's environment (upper-cased,
+  non-alphanumeric runs replaced with `_`), fails before step 1 if the variable is
+  missing, and scrubs the value from errors and health findings.
+- **Replay**: `mix gpui.inspect run_flow smoke/save_profile.json` or
+  `GPUI.Inspector.Flow.run/3` validates every step before running step 1, stops at the
+  first failure (naming its 1-based step number, command, arguments, and error), and
+  fails if the runtime/session/display died or was restarted, or if anything in the app's
+  VM logged an error while the flow ran (warnings are reported without failing). With
+  `gpui_dev`, `mix gpui.smoke` launches the app and replays a folder of flows against that
+  single app instance in name order.

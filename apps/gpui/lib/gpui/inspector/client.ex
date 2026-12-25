@@ -12,6 +12,11 @@ defmodule GPUI.Inspector.Client do
 
   alias GPUI.Inspector.Server
 
+  @default_timeout 120_000
+  @default_step_timeout 60_000
+  @step_margin_ms 5_000
+  @timeout_headroom 15_000
+
   @type endpoint :: %{optional(String.t()) => term()}
 
   @doc """
@@ -170,12 +175,42 @@ defmodule GPUI.Inspector.Client do
   end
 
   @doc """
+  Computes a reply wait (in ms) that exceeds both the default client timeout and the
+  time `cmd` with `args` may legitimately take (including `run_flow` across all steps
+  and any command with its own `"timeout"`).
+  """
+  @spec reply_timeout(String.t(), map()) :: pos_integer()
+  def reply_timeout("run_flow", %{"steps" => steps} = args) when is_list(steps) do
+    base =
+      case args["step_timeout"] do
+        ms when is_integer(ms) and ms > 0 -> ms
+        _default -> @default_step_timeout
+      end
+
+    total =
+      Enum.reduce(steps, 0, fn step, acc ->
+        own = if is_map(step) and is_map(step["args"]), do: step["args"]["timeout"]
+        step_ms = if is_integer(own) and own > 0, do: max(base, own + @step_margin_ms), else: base
+        acc + step_ms
+      end)
+
+    max(@default_timeout, total + @timeout_headroom)
+  end
+
+  def reply_timeout(_cmd, %{"timeout" => timeout}) when is_integer(timeout) and timeout > 0,
+    do: max(@default_timeout, timeout + @timeout_headroom)
+
+  def reply_timeout(_cmd, _args), do: @default_timeout
+
+  @doc """
   Sends `cmd` with `args` (a map; `nil` values are dropped) and returns the decoded result
-  or the endpoint's error string. `timeout` bounds the whole reply in ms.
+  or the endpoint's error string. `timeout` bounds the whole reply in ms (defaulting to
+  `reply_timeout/2`).
   """
   @spec request(endpoint(), String.t(), map(), timeout()) ::
           {:ok, term()} | {:error, String.t()}
-  def request(endpoint, cmd, args \\ %{}, timeout \\ 120_000) do
+  def request(endpoint, cmd, args \\ %{}, timeout \\ nil) do
+    timeout = timeout || reply_timeout(cmd, args)
     args = Map.reject(args, fn {_key, value} -> is_nil(value) end)
     line = JSON.encode!(%{token: endpoint["token"], cmd: cmd, args: args})
 

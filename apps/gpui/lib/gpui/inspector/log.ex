@@ -30,6 +30,17 @@ defmodule GPUI.Inspector.Log do
     :exit, {:normal, _} -> attach(owner)
   end
 
+  @doc "Current log sequence number (0 when the buffer is not started)."
+  @spec mark() :: non_neg_integer()
+  def mark do
+    case :ets.whereis(@table) do
+      :undefined -> 0
+      _table -> :ets.lookup_element(@table, :seq, 2)
+    end
+  rescue
+    ArgumentError -> 0
+  end
+
   @doc "Entries after `since` (a `seq`), at or above `level` (`:debug` by default), oldest first."
   @spec since(non_neg_integer(), Logger.level()) :: [map()]
   def since(since \\ 0, level \\ :debug) do
