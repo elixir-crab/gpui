@@ -1,15 +1,17 @@
-# Inspecting a running app
+# Inspecting and driving a running app
 
-`GPUI.Inspector` inspects a running `GPUI.Runtime` without changing application state:
-where every element and text run is laid out on screen, what is under a point, an
-accessibility outline of the window, its rendered tree, handled events, root assigns,
-and waiting assertions that retry until a condition holds.
+`GPUI.Inspector` inspects and drives a running `GPUI.Runtime`: where every element and
+text run is laid out on screen, what is under a point, an accessibility outline of the
+window, its rendered tree, handled events, root assigns, waiting assertions that retry
+until a condition holds, and mouse and keyboard actions dispatched through GPUI's own
+event pipeline.
 
 Layout recording in `GPUI.Display.Native` stays off until something asks for a layout,
 so an application that is not inspected does not record bounds or extra per-render
-inspection state. Once enabled, recording remains on for the lifetime of that runtime
-and `GPUI.Display.Native` retains up to 64 recent synchronized trees per window to pair
-each frame with the tree it drew.
+inspection state. Input injection likewise adds no work to an application nobody
+inspects. Once layout recording is enabled, it remains on for the lifetime of that
+runtime and `GPUI.Display.Native` retains up to 64 recent synchronized trees per window
+to pair each frame with the tree it drew.
 
 ## Finding runtimes and windows
 
@@ -117,6 +119,94 @@ pass, raising `ArgumentError` with the last observed value on timeout. String `w
 and non-exact `text:` assertions include a `:note` when they only matched a substring of
 longer text.
 
+## Acting on the window
+
+Actions dispatch through GPUI's own event pipeline (`Window::dispatch_event` and
+`Window::dispatch_keystroke`), never calling view handlers directly. Hit testing, focus,
+and key bindings are the application's real ones, and positions are window content
+coordinates converted once natively.
+
+### Pointer actions
+
+- `GPUI.Inspector.click/3` moves to the target's center (or `at: {dx, dy}` from its
+  top-left), presses, and releases. Options: `:button` (`"left"`, `"right"`, `"middle"`),
+  `:modifiers` (any of `"shift"`, `"alt"`, `"option"`, `"ctrl"`, `"control"`, `"cmd"`,
+  `"command"`, `"super"`, `"win"`, `"platform"`, `"primary"`, `"secondary"`, `"fn"`),
+  `:at`, `:click_count`, `:option` (on a select, combobox, tabs, or radio group, chooses
+  that option), `:timeout`, `:force`.
+- `GPUI.Inspector.dblclick/3` double-clicks a target (`click_count: 2`).
+- `GPUI.Inspector.hover/3` moves the pointer onto a target (or `at: {dx, dy}`) once it is
+  visible, stable, and uncovered.
+- `GPUI.Inspector.move/3`, `GPUI.Inspector.down/3`, and `GPUI.Inspector.up/3` send
+  individual pointer moves, presses, and releases (with optional `at: {dx, dy}`) without
+  waiting on actionability checks.
+- `GPUI.Inspector.drag/4` presses on `from` (or `from_at: {dx, dy}`), glides to `to` (or
+  `to_at: {dx, dy}`) in `:steps` frames (default 12), and releases. When both endpoints
+  live inside the same scrollable container, it scrolls while holding the button; if
+  anything fails while the button is held, it releases outside the window.
+- `GPUI.Inspector.scroll/4` turns the mouse wheel by `{dx, dy}` (positive `dy` scrolls
+  down) over a target, verifying that scrollable collections reporting `scroll` follow
+  the requested delta.
+- `GPUI.Inspector.scroll_to/3` scrolls scrollable containers holding a target—including
+  offstage items of lazy collections (`GPUI.UI.virtual_collection/1`,
+  `GPUI.UI.virtual_list/1`, `GPUI.UI.tree/1`, `GPUI.UI.data_table/1`)—until the target is
+  in view.
+
+### Keyboard, text, and controls
+
+- `GPUI.Inspector.press/3` sends a keystroke (`"enter"`, `"shift-tab"`, `"primary-s"`, …)
+  with optional `modifiers:` and `target:` (focused first). Pressing Tab reports which
+  element received focus (`focused:`).
+- `GPUI.Inspector.type/3` types characters one keystroke at a time into the focused input
+  (or clicks `into: target` first).
+- `GPUI.Inspector.fill/4` waits until an input is visible, enabled, and editable, focuses
+  it, selects all, types the text, and waits until the input shows that text—failing with
+  what the input shows instead if the application rewrote or refused it.
+- `GPUI.Inspector.clear/3` empties an input (`fill(runtime, target, "")`).
+- `GPUI.Inspector.focus/3` and `GPUI.Inspector.blur/2` move or clear keyboard focus.
+- `GPUI.Inspector.check/3` and `GPUI.Inspector.uncheck/3` toggle checkboxes and switches
+  and wait until their checked state matches.
+- `GPUI.Inspector.select_option/4` chooses an option by label or value: on
+  `GPUI.UI.select/1` and `GPUI.UI.combobox/1` it opens the list, navigates with arrow
+  keys, and confirms with Enter; on `GPUI.UI.tabs/1` and `GPUI.UI.radio_group/1` it
+  clicks the option directly and waits until it is selected. Individual tabs and radio
+  options are also recorded under their control with roles `"tab"` and `"radio"`, so
+  `find/3`, `click/3`, `aria_snapshot/2`, and `tree/2` can address them by name.
+
+```elixir
+GPUI.Inspector.fill(runtime, "title-input", "Invoice 8")
+GPUI.Inspector.check(runtime, "send-copy")
+GPUI.Inspector.select_option(runtime, "language", "Elixir")
+GPUI.Inspector.click(runtime, [role: "button", name: "Save"])
+```
+
+### Waiting and action effects
+
+Before acting, pointer and text actions wait (up to `:timeout`, default 5000 ms) until
+the target is visible (scrolling it into view when inside a scrollable area), stable
+across two frames, enabled, editable where text is entered, and not covered at the target
+point (including by an open dialog). Timeouts name the check that failed and why.
+
+Every action returns the handled `events` and an `effect` summary:
+
+```elixir
+%{
+  handled: 1,
+  assigns_changed: [:count],
+  redrawn: true,
+  verdict: "changed state"
+}
+```
+
+### Masked inputs
+
+When `type/3`, `fill/4`, `clear/3`, or a text-producing `press/3` acts on a masked
+`GPUI.UI.input/1` (or when the focused element cannot be determined within 200 ms), the
+returned text or key is replaced with `"[masked]"` and `:masked` is set to `true`.
+Events returned in the action result go through the same redaction as `events/2` (which
+also masks `:error` when a handler fails), and neither `effect` nor timeout errors echo
+the secret.
+
 ## Frame synchronization and display support
 
 Reads wait for the frame that drew the window's latest tree, so a read right after
@@ -129,6 +219,7 @@ did not change during the read.
 The window doesn't have to be in view: one that other windows cover, which the system
 stops asking for frames, is drawn for the read, about a tenth of a second later. A window
 that still hasn't drawn within the timeout raises an error instead of returning a stale
-layout. A display that does not implement `c:GPUI.Display.inspect_layout/2`
-(such as `GPUI.Test.Display`) still supports `runtimes/0`, `windows/1`, `tree/2`,
-`events/2`, and `assigns/2`, and raises a clear error on layout reads.
+layout. A display that does not implement `c:GPUI.Display.inspect_layout/2` or
+`c:GPUI.Display.inject_input/3` (such as `GPUI.Test.Display`) still supports `runtimes/0`,
+`windows/1`, `tree/2`, `events/2`, and `assigns/2`, and raises a clear error on layout
+reads or input injection.

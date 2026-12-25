@@ -13,11 +13,14 @@ defmodule GPUI.Inspector.Model do
     ui_input: "textbox",
     text_input: "textbox",
     ui_select: "combobox",
+    ui_select_option: "option",
     ui_combobox: "combobox",
     ui_slider: "slider",
     ui_progress: "progressbar",
     ui_radio_group: "radiogroup",
+    ui_radio_option: "radio",
     ui_tabs: "tablist",
+    ui_tab: "tab",
     ui_dialog: "dialog",
     ui_dropdown_menu_item: "menuitem",
     button: "button",
@@ -43,6 +46,14 @@ defmodule GPUI.Inspector.Model do
     ui_data_table: :ui_table_row
   }
 
+  # Owned option elements drawn by a control outside the rendered Elixir tree.
+  @part_types %{
+    ui_select: :ui_select_option,
+    ui_combobox: :ui_select_option,
+    ui_radio_group: :ui_radio_option,
+    ui_tabs: :ui_tab
+  }
+
   # Roles whose name comes from the text inside them when they have no label.
   @named_by_content ~w(button link tab menuitem option checkbox radio switch heading cell
                        row listitem treeitem tooltip dialog alert)
@@ -60,11 +71,14 @@ defmodule GPUI.Inspector.Model do
       |> Enum.map(&enrich(&1, nodes, viewport))
       |> Enum.sort_by(& &1.order)
 
+    dialogs = for %{type: :ui_dialog, index: index} <- elements, do: index
+
     %{
       frame: layout.frame,
       viewport: viewport,
       elements: elements,
       nodes: nodes,
+      dialogs: dialogs,
       # Whether anything in the window has keyboard focus, a recorded element or not.
       focus: Map.get(layout, :focus, Enum.any?(elements, & &1.focused))
     }
@@ -73,7 +87,7 @@ defmodule GPUI.Inspector.Model do
   @doc "The fields of an element a caller reads (no internals)."
   def public(element) do
     element
-    |> Map.drop([:attrs, :ancestors, :clip, :visible_rect, :type, :content])
+    |> Map.drop([:attrs, :ancestors, :clip, :visible_rect, :type, :content, :masked])
     |> Map.reject(fn {_key, value} -> value in [nil, []] end)
   end
 
@@ -168,8 +182,8 @@ defmodule GPUI.Inspector.Model do
       expanded: element.expanded,
       focused: element.focused || nil,
       enabled: if(element.enabled, do: nil, else: false),
-      value: if(element.role in ~w(textbox combobox slider), do: element.value),
-      options: options(element),
+      value: if(element.role in ~w(textbox combobox slider progressbar), do: element.value),
+      options: if(element.type in [:ui_select, :ui_combobox], do: options(element)),
       children: children
     }
     |> Map.reject(fn {_key, value} -> value in [nil, []] end)
@@ -214,15 +228,20 @@ defmodule GPUI.Inspector.Model do
   defp indent(depth), do: String.duplicate("  ", depth)
 
   @doc """
-  A select's or combobox's options, each `%{label:, value:}`, in order (they aren't in
-  the tree while its list is closed); `[]` for other elements.
+  A control's declared options (`ui_select`, `ui_combobox`, `ui_radio_group`, `ui_tabs`),
+  each `%{label:, value:}` (with `disabled: true` when disabled), in order; `[]` for other
+  elements.
   """
-  def options(%{type: type, attrs: attrs}) when type in [:ui_select, :ui_combobox],
-    do: Enum.map(attrs[:options] || [], &option/1)
+  def options(%{type: type, attrs: attrs})
+      when type in [:ui_select, :ui_combobox, :ui_radio_group, :ui_tabs],
+      do: Enum.map(attrs[:options] || [], &option/1)
 
   def options(_element), do: []
 
   defp option(%{label: label, value: value, disabled: true}),
+    do: %{label: label, value: value, disabled: true}
+
+  defp option(%{"label" => label, "value" => value, "disabled" => true}),
     do: %{label: label, value: value, disabled: true}
 
   defp option(%{label: label, value: value}), do: %{label: label, value: value}
@@ -239,8 +258,10 @@ defmodule GPUI.Inspector.Model do
   @doc """
   What the tree has in the items of lazy collections that aren't drawn (a virtual list
   renders only the items in view, and those around them): an element for each node
-  inside such an item, laid out nowhere (no size, `visible: false`). Used so `nth:`
-  selectors count every item consistently whether drawn or not.
+  inside such an item, laid out nowhere (no size, `visible: false`), with `reveal`: the
+  tree positions of the `collection` to scroll and of the `item` to scroll it to
+  (`item_position/2` says which of its items that is). The outermost undrawn item when
+  they nest: it has to be drawn first.
   """
   def offstage(model) do
     laid_out = MapSet.new(model.elements, & &1.index)
@@ -248,7 +269,7 @@ defmodule GPUI.Inspector.Model do
 
     for {index, node} <- model.nodes,
         not MapSet.member?(laid_out, index),
-        undrawn_item?(model.nodes, laid_out, [index | node.ancestors]) do
+        reveal = undrawn_item(model.nodes, laid_out, [index | node.ancestors]) do
       %{
         index: index,
         id: nil,
@@ -265,18 +286,34 @@ defmodule GPUI.Inspector.Model do
         text: if(node.type == :text, do: node.content)
       }
       |> enrich(model.nodes, viewport)
+      |> Map.put(:reveal, reveal)
     end
   end
 
-  defp undrawn_item?(nodes, laid_out, chain) do
+  # The outermost drawn lazy collection along `chain` (a node and its ancestors, nearest
+  # first) whose item on it isn't drawn.
+  defp undrawn_item(nodes, laid_out, chain) do
     chain
     |> Enum.reverse()
     |> Enum.chunk_every(2, 1, :discard)
-    |> Enum.any?(fn [collection, item] ->
+    |> Enum.find_value(fn [collection, item] ->
       item_type = @lazy_items[nodes[collection].type]
 
-      item_type != nil and nodes[item].type == item_type and
-        MapSet.member?(laid_out, collection) and not MapSet.member?(laid_out, item)
+      if item_type != nil and nodes[item].type == item_type and
+           MapSet.member?(laid_out, collection) and not MapSet.member?(laid_out, item),
+         do: %{collection: collection, item: item}
+    end)
+  end
+
+  @doc """
+  Where an `offstage/1` element's item is among its collection's items, from 0 (the
+  collection's other children, a table's columns, aren't items).
+  """
+  def item_position(model, %{reveal: %{collection: collection, item: item}}) do
+    item_type = @lazy_items[model.nodes[collection].type]
+
+    Enum.count(model.nodes, fn {index, node} ->
+      index < item and node.type == item_type and List.first(node.ancestors) == collection
     end)
   end
 
@@ -335,19 +372,20 @@ defmodule GPUI.Inspector.Model do
   defp tree_node(type, attrs, ancestors, content),
     do: %{type: type, attrs: attrs, ancestors: ancestors, content: content}
 
-  # An open select's options are drawn outside the rendered tree, each recorded with its
-  # select (`owner`): each becomes a node of its own inside the select, numbered past the
-  # tree's positions, with the option's attributes (`disabled`, and `selected` for the
-  # application's value).
+  # Control options drawn outside the rendered tree (an open select's options, a radio
+  # group's radios, a tab bar's tabs), each recorded with its parent control (`owner`):
+  # each becomes a node of its own inside the parent, numbered past the tree's positions,
+  # with the option's attributes (`disabled`, `selected`, and for radios `checked`).
   defp place_parts(elements, nodes) do
     next = (nodes |> Map.keys() |> Enum.max(fn -> -1 end)) + 1
 
     {elements, {nodes, _next}} =
       Enum.map_reduce(elements, {nodes, next}, fn
         %{owner: owner} = part, {nodes, index} when is_map_key(nodes, owner) ->
-          select = nodes[owner]
-          attrs = part_attrs(select.attrs, part[:value])
-          node = tree_node(:ui_select_option, attrs, [owner | select.ancestors], part.label)
+          parent = nodes[owner]
+          type = part_type(part, parent.type)
+          attrs = part_attrs(parent, part[:value])
+          node = tree_node(type, attrs, [owner | parent.ancestors], part.label)
           {%{part | index: index}, {Map.put(nodes, index, node), index + 1}}
 
         element, acc ->
@@ -357,14 +395,23 @@ defmodule GPUI.Inspector.Model do
     {elements, nodes}
   end
 
-  defp part_attrs(select_attrs, value) do
-    option = Enum.find(options(%{type: :ui_select, attrs: select_attrs}), &(&1.value == value))
+  defp part_type(%{tag: "ui_radio_option"}, _parent_type), do: :ui_radio_option
+  defp part_type(%{tag: "ui_tab"}, _parent_type), do: :ui_tab
+  defp part_type(%{tag: "ui_select_option"}, _parent_type), do: :ui_select_option
+  defp part_type(_part, parent_type), do: Map.get(@part_types, parent_type, :ui_select_option)
 
-    %{
+  defp part_attrs(parent, value) do
+    option = Enum.find(options(parent), &(&1.value == value))
+    selected? = parent.attrs[:value] == value
+
+    base = %{
       value: value,
-      disabled: (option && option[:disabled]) == true,
-      selected: if(select_attrs[:value] == value, do: true)
+      disabled: (option && option[:disabled]) == true
     }
+
+    if parent.type == :ui_radio_group,
+      do: Map.put(base, :checked, selected?),
+      else: Map.put(base, :selected, if(selected?, do: true))
   end
 
   ## Elements
@@ -400,7 +447,8 @@ defmodule GPUI.Inspector.Model do
       checked: checked(attrs, role),
       selected: selected(attrs),
       expanded: flag(attrs[:accessibility_expanded]),
-      value: value(element, attrs),
+      masked: type == :ui_input and flag(attrs[:masked]) == true,
+      value: value(element, type, attrs),
       editable: editable(type, disabled, attrs),
       focused: focused(element, type)
     })
@@ -490,7 +538,9 @@ defmodule GPUI.Inspector.Model do
 
   defp selected(attrs), do: flag(attrs[:selected]) || flag(attrs[:accessibility_selected])
 
-  defp value(element, attrs) do
+  defp value(_element, :ui_progress, %{indeterminate: true}), do: nil
+
+  defp value(element, _type, attrs) do
     cond do
       flag(attrs[:masked]) == true -> nil
       is_binary(element[:value]) -> element.value
@@ -503,10 +553,11 @@ defmodule GPUI.Inspector.Model do
   defp clip([x, y, w, h]), do: {x, y, w, h}
   defp clip(_none), do: nil
 
-  defp intersect(nil, _rect), do: nil
-  defp intersect(_rect, nil), do: nil
+  @doc false
+  def intersect(nil, _rect), do: nil
+  def intersect(_rect, nil), do: nil
 
-  defp intersect({x1, y1, w1, h1}, {x2, y2, w2, h2}) do
+  def intersect({x1, y1, w1, h1}, {x2, y2, w2, h2}) do
     left = max(x1, x2)
     top = max(y1, y2)
     right = min(x1 + w1, x2 + w2)
@@ -514,13 +565,105 @@ defmodule GPUI.Inspector.Model do
     if right > left and bottom > top, do: {left, top, right - left, bottom - top}
   end
 
+  @doc """
+  The point an action aims at: the centre of what is visible of it. A switch or checkbox
+  is laid out as wide as its row but answers only on its toggle and label, which start
+  at its left edge, so it is aimed at there.
+  """
+  def center(%{tag: tag, visible_rect: {x, y, w, h}}) when tag in ~w(ui_switch ui_checkbox),
+    do: {x + min(w / 2, h), y + h / 2}
+
+  def center(%{visible_rect: {x, y, w, h}}), do: {x + w / 2, y + h / 2}
+  def center(element), do: {element.x + element.width / 2, element.y + element.height / 2}
+
   @doc "Laid-out elements containing a point, topmost first."
   def stack(model, {x, y}) do
+    by_index = Map.new(model.elements, &{&1.index, &1})
+
     model.elements
     |> Enum.filter(&(within?({x, y}, rect(&1)) and within?({x, y}, &1.clip)))
-    |> Enum.sort_by(& &1.order, :desc)
+    |> Enum.sort_by(&stack_order(&1, by_index), :desc)
   end
+
+  # Owned parts (tabs, radio options) are painted inside their owner even though the
+  # owner's component bounds are recorded after its children prepaint: put each part
+  # above its owner so hit-testing picks the option, not the whole control.
+  defp stack_order(%{owner: owner, order: order}, by_index) when is_integer(owner) do
+    owner_order =
+      case by_index[owner] do
+        %{order: o} -> o
+        nil -> order
+      end
+
+    {max(order, owner_order), 1, order}
+  end
+
+  defp stack_order(%{order: order}, _by_index), do: {order, 0, order}
 
   defp within?({x, y}, {rx, ry, rw, rh}), do: x >= rx and x < rx + rw and y >= ry and y < ry + rh
   defp rect(element), do: {element.x, element.y, element.width, element.height}
+
+  @doc """
+  What would take pointer input at `point` instead of `element`: an element drawn over it
+  there that handles input and is not inside it, or an open dialog it is not in. Nil when
+  the element receives it.
+  """
+  def covering(model, element, point) do
+    above =
+      model
+      |> stack(point)
+      |> Enum.take_while(&(&1.order > element.order))
+      |> Enum.find(&(&1.features != [] and not inside?(&1, element) and not inside?(element, &1)))
+
+    cond do
+      above ->
+        above
+
+      model.dialogs != [] and not in_dialog?(model, element) ->
+        dialog = List.last(model.dialogs)
+
+        %{
+          tag: "ui_dialog",
+          role: "dialog",
+          index: dialog,
+          name: model.nodes[dialog].attrs[:title],
+          id: model.nodes[dialog].attrs[:id]
+        }
+
+      true ->
+        nil
+    end
+  end
+
+  @doc "Whether `element` is in the topmost open dialog."
+  def in_dialog?(%{dialogs: []}, _element), do: false
+
+  def in_dialog?(%{dialogs: dialogs}, element),
+    do: List.last(dialogs) in [element.index | element.ancestors]
+
+  @doc """
+  The nearest scrollable area holding `element`: among its ancestors, or by geometry for
+  an element the rendered tree doesn't place.
+  """
+  def scroll_area(model, %{ancestors: []} = element) do
+    model.elements
+    |> Enum.filter(
+      &("scroll" in &1.features and &1.index != element.index and contains?(&1, element))
+    )
+    |> Enum.min_by(&(&1.width * &1.height), fn -> nil end)
+  end
+
+  def scroll_area(model, element) do
+    by_index = Map.new(model.elements, &{&1.index, &1})
+
+    Enum.find_value(element.ancestors, &scrolling(by_index[&1]))
+  end
+
+  defp scrolling(%{features: features} = area), do: if("scroll" in features, do: area)
+  defp scrolling(nil), do: nil
+
+  defp contains?(area, element),
+    do:
+      element.x >= area.x - 1 and element.x + element.width <= area.x + area.width + 1 and
+        (area.height == 0 or element.height <= area.height + 1)
 end

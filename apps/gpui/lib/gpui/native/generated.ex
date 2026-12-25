@@ -78,6 +78,10 @@ defmodule GPUI.Native.Generated do
         :erlang.nif_error(:nif_not_loaded)
       end
 
+      def inject_input(_runtime, _window_id, _names, _numbers, _modifiers) do
+        :erlang.nif_error(:nif_not_loaded)
+      end
+
       def put_resource(_runtime, _resource_id, _resource) do
         :erlang.nif_error(:nif_not_loaded)
       end

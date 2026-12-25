@@ -95,6 +95,12 @@ defmodule GPUI.Display.Native do
   def draw_window(display, window_id) when is_integer(window_id) and window_id > 0,
     do: GenServer.call(display, {:draw_window, window_id})
 
+  @doc "Dispatches an injected mouse, keyboard, focus, blur, or reveal input into a native window."
+  @impl GPUI.Display
+  def inject_input(display, window_id, input)
+      when is_integer(window_id) and window_id > 0 and is_map(input),
+      do: GenServer.call(display, {:inject_input, window_id, input})
+
   @impl GenServer
   def init(opts) do
     identity = Keyword.get(opts, :application_identity)
@@ -204,6 +210,31 @@ defmodule GPUI.Display.Native do
   def handle_call({:draw_window, window_id}, _from, state) do
     reply = GPUI.Native.Backend.draw_window(state.runtime, window_id)
     {:reply, normalize_frame_reply(reply), state}
+  end
+
+  def handle_call({:inject_input, window_id, input}, _from, state) do
+    names = [
+      Map.fetch!(input, :kind),
+      Map.get(input, :button) || "",
+      Map.get(input, :key) || ""
+    ]
+
+    numbers = Enum.map([:x, :y, :delta_x, :delta_y, :clicks], &((Map.get(input, &1) || 0) / 1))
+
+    reply =
+      case GPUI.Native.Backend.inject_input(
+             state.runtime,
+             window_id,
+             names,
+             numbers,
+             Map.get(input, :modifiers) || []
+           ) do
+        {:ok, _result} -> :ok
+        {:error, "unknown_window"} -> {:error, :window_not_found}
+        {:error, reason} -> {:error, reason}
+      end
+
+    {:reply, reply, state}
   end
 
   defp async_frame_reply(from, call),

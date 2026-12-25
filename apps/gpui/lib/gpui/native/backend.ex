@@ -100,6 +100,10 @@ defmodule GPUI.Native.Backend do
   @doc "Draws a native window now, whether or not the system asks it for a frame."
   def draw_window(runtime, window_id), do: call(:draw_window, [runtime, window_id])
 
+  @doc "Injects a pointer, wheel, keyboard, focus, blur, or reveal input into a native window."
+  def inject_input(runtime, window_id, names, numbers, modifiers),
+    do: call(:inject_input, [runtime, window_id, names, numbers, modifiers])
+
   @doc "Installs a renderer resource in a native runtime."
   def put_resource(runtime, resource_id, resource),
     do: call(:put_resource, [runtime, resource_id, resource])

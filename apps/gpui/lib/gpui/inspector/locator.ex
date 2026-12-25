@@ -1,6 +1,6 @@
 defmodule GPUI.Inspector.Locator do
   @moduledoc """
-  Targets for `GPUI.Inspector`: which element a query, wait or assertion is about.
+  Targets for `GPUI.Inspector`: which element an action, query, wait or assertion is about.
 
   A target is one of:
 

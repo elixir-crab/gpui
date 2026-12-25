@@ -178,6 +178,13 @@ pub(crate) fn render(
     component
         .collection
         .reconcile_reveal(reveal, node.reveal_strategy.as_deref());
+    component.collection.reveal_requested(
+        &context.runtime,
+        context.window_id,
+        &node.id,
+        offset,
+        rows.len(),
+    );
     component
         .collection
         .reset_range_without_event(node.range.as_deref());

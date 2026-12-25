@@ -182,6 +182,15 @@ pub(crate) fn render(
         .components
         .virtual_collection_mut(&node.id)
         .expect("virtual collection must exist after insertion");
+    // An item the inspector scrolls to (`Inspector::request_reveal`).
+    if let Some(position) = context
+        .runtime
+        .inspector
+        .take_reveal(context.window_id, &node.id)
+        .filter(|position| *position < component.item_keys.len())
+    {
+        reveal_item(&component.list_state, position, Some("top"));
+    }
     let list_state = component.list_state.clone();
     install_scroll_handler(
         &list_state,

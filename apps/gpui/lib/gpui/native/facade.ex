@@ -83,6 +83,16 @@ defmodule GPUI.Native.Facade do
         apply(GPUI.Native.Backend.module(), :draw_window, [_runtime, _window_id])
       end
 
+      def inject_input(_runtime, _window_id, _names, _numbers, _modifiers) do
+        apply(GPUI.Native.Backend.module(), :inject_input, [
+          _runtime,
+          _window_id,
+          _names,
+          _numbers,
+          _modifiers
+        ])
+      end
+
       def put_resource(_runtime, _resource_id, _resource) do
         apply(GPUI.Native.Backend.module(), :put_resource, [_runtime, _resource_id, _resource])
       end

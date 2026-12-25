@@ -1,9 +1,10 @@
 defmodule GPUI.Inspector do
   @moduledoc """
-  Read-only inspection of a running GPUI application: where every element is laid out on
-  screen and what state it is in, what is under a point, an accessibility outline of the
-  window, its rendered tree, root assigns, handled events, and waiting assertions that
-  retry until a condition holds.
+  Inspect and drive a running GPUI application: where every element is laid out on screen
+  and what state it is in, what is under a point, an accessibility outline of the window,
+  its rendered tree, root assigns, handled events, waiting assertions that retry until a
+  condition holds, and mouse and keyboard actions dispatched through GPUI's own event
+  pipeline.
 
   Every function takes a `GPUI.Runtime` (`runtimes/0` lists this node's) and options:
 
@@ -32,15 +33,36 @@ defmodule GPUI.Inspector do
   changing; with another display a read during which the window's tree changed is retried.
   Reads raise once `:timeout` (5000 ms by default) passes without such a read.
 
-  Layout comes from the display (`c:GPUI.Display.inspect_layout/2`; the native display
-  records layout only once something asks). A renderer-independent test display has a
-  tree, events and assigns, and returns a clear error for layout reads.
+  ## Acting on the window
+
+  `click/3`, `dblclick/3`, `hover/3`, `move/3`, `down/3`, `up/3`, `drag/4`, `scroll/4`,
+  `scroll_to/3`, `press/3`, `type/3`, `fill/4`, `clear/3`, `focus/3`, `blur/2`, `check/3`,
+  `uncheck/3`, and `select_option/4` drive the window through GPUI's own event dispatch
+  (`Window::dispatch_event` and `Window::dispatch_keystroke`), so hit testing, focus, and
+  key bindings are the application's real ones.
+
+  Actions wait until their target is actionable (visible, stable across two frames,
+  enabled, editable where text goes in, and not covered at the target point, including by
+  an open dialog) and return what happened: the handled `events` and `effect`
+  (`%{handled:, assigns_changed:, redrawn:, verdict:}`). Text typed or filled into a
+  masked `GPUI.UI.input/1` (or when the focused element cannot be determined within 200 ms)
+  is replaced with `"[masked]"` in results, events, and errors.
+
+  Layout and input come from the display (`c:GPUI.Display.inspect_layout/2` and
+  `c:GPUI.Display.inject_input/3`; the native display records layout only once something
+  asks). A renderer-independent test display has a tree, events and assigns, and returns a
+  clear error for layout reads and input injection.
   """
 
   alias GPUI.Inspector.{Drawn, Locator, Model}
   alias GPUI.Runtime
 
   @timeout 5_000
+  @settle_ms 60
+  @masking_read_ms 200
+  @scroll_attempts 20
+  @pointer_checks [:visible, :stable, :enabled, :receives]
+  @hover_checks [:visible, :stable, :receives]
   @state_keys [
     :role,
     :name,
@@ -55,6 +77,9 @@ defmodule GPUI.Inspector do
   ]
   @assertions ~w(text value visible hidden enabled disabled checked focused selected expanded
                  count assigns)a
+  @non_text_keys ~w(tab enter return escape esc up down left right home end pageup pagedown
+                    backspace delete)
+  @modifiers ~w(shift alt option ctrl control cmd command super win platform primary secondary fn)
 
   @typedoc "An element id, label or text, a window point, or a selector (`GPUI.Inspector.Locator`)."
   @type target :: Locator.t()
@@ -146,7 +171,13 @@ defmodule GPUI.Inspector do
     laid_out = if layout, do: Model.build(layout, tree).elements, else: []
     by_index = Map.new(laid_out, &{&1.index, &1})
     by_id = for %{id: id} = element <- laid_out, id != nil, into: %{}, do: {id, element}
-    {nodes, _next} = node(tree, 0, {by_id, by_index}, Keyword.get(opts, :all, false))
+
+    by_owner =
+      laid_out
+      |> Enum.filter(&is_integer(&1[:owner]))
+      |> Enum.group_by(& &1.owner)
+
+    {nodes, _next} = node(tree, 0, {by_id, by_index, by_owner}, Keyword.get(opts, :all, false))
 
     case nodes do
       [root] -> root
@@ -184,6 +215,12 @@ defmodule GPUI.Inspector do
           into: %{},
           do: {String.replace_prefix(name, "phx-", ""), value}
 
+    parts =
+      laid_out
+      |> elem(2)
+      |> Map.get(index, [])
+      |> Enum.map(&part_node/1)
+
     node =
       compact(
         %{
@@ -193,7 +230,7 @@ defmodule GPUI.Inspector do
           label: attrs[:accessibility_label] || attrs[:label] || attrs[:title],
           events: if(events == %{}, do: nil, else: events),
           class: if(all?, do: attrs[:class]),
-          children: elements
+          children: elements ++ parts
         },
         element
       )
@@ -210,13 +247,15 @@ defmodule GPUI.Inspector do
   defp node(_other, index, _laid_out, _all?), do: {[], index}
 
   # The laid-out element for a node: by id, else by tree position when it looks the same.
-  defp match({by_id, by_index}, id, index, same?) do
+  defp match({by_id, by_index, _by_owner}, id, index, same?) do
     cond do
       id && by_id[id] -> by_id[id]
       (element = by_index[index]) && element.id == id && same?.(element) -> element
       true -> nil
     end
   end
+
+  defp part_node(part), do: compact(%{tag: part.type, label: part.label}, part)
 
   defp compact(node, nil), do: Map.reject(node, fn {_key, value} -> value in [nil, []] end)
 
@@ -361,6 +400,1011 @@ defmodule GPUI.Inspector do
     end
   end
 
+  ## Acting
+
+  @doc """
+  Clicks `target`: moves the pointer to its centre (or `at: {dx, dy}` from its top-left),
+  presses and releases. Waits until it is visible, stable, enabled and receives the click.
+  Options: `:button` (`"left"`, `"right"`, `"middle"`), `:modifiers` (any of
+  `"shift"`, `"alt"`, `"option"`, `"ctrl"`, `"control"`, `"cmd"`, `"command"`, `"super"`,
+  `"win"`, `"platform"`, `"primary"`, `"secondary"`, `"fn"`), `:at` (`{dx, dy}` or
+  `[dx, dy]`), `:click_count`, `:option`, `:timeout`, `:force`, `:window`.
+
+  On a select or combobox, `option:` (its label or value) opens it and chooses that
+  option in one step, as `select_option/4` does. A click without it only opens the list:
+  the effect's verdict then says to pass `option:`. An open select's options are in the
+  layout too (role `option`, inside the select): `click` one as any other element.
+  """
+  @spec click(GenServer.server(), target(), keyword()) :: map()
+  def click(runtime, target, opts \\ []) do
+    case Keyword.pop(opts, :option) do
+      {nil, opts} -> press_click(runtime, target, opts)
+      {option, opts} -> select_option(runtime, target, option, opts)
+    end
+  end
+
+  defp press_click(runtime, target, opts) do
+    {result, _element} = click_element(runtime, target, opts)
+    result
+  end
+
+  defp click_element(runtime, target, opts) do
+    press = press_opts(opts)
+    window_id = window_id(runtime, opts)
+    {element, point, model} = locate!(runtime, window_id, target, @pointer_checks, opts)
+    clicks = max(Keyword.get(opts, :click_count, 1), 1)
+
+    result =
+      runtime
+      |> act(window_id, aimed(element, point, model), fn ->
+        input!(runtime, window_id, :move, point)
+
+        for count <- 1..clicks do
+          input!(runtime, window_id, :down, point, [clicks: count] ++ press)
+          input!(runtime, window_id, :up, point, [clicks: count] ++ press)
+        end
+      end)
+      |> opened_select(element)
+
+    {result, element}
+  end
+
+  # Opening a select changes nothing in the app: say how to choose in it.
+  defp opened_select(%{events: [], effect: effect} = result, %{type: type} = element)
+       when type in [:ui_select, :ui_combobox] do
+    hint =
+      "; a click only opens #{Model.describe(element)}: click it with option: LABEL " <>
+        "or use select_option to choose one"
+
+    %{result | effect: %{effect | verdict: effect.verdict <> hint}}
+  end
+
+  defp opened_select(result, _element), do: result
+
+  @doc "Double-clicks `target` (a second press and release with click count 2); as `click/3`."
+  @spec dblclick(GenServer.server(), target(), keyword()) :: map()
+  def dblclick(runtime, target, opts \\ []),
+    do: click(runtime, target, Keyword.put(opts, :click_count, 2))
+
+  @doc """
+  Moves the pointer over `target` (or `at: {dx, dy}` from its top-left), once it is
+  visible, stable and would receive it.
+  """
+  @spec hover(GenServer.server(), target(), keyword()) :: map()
+  def hover(runtime, target, opts \\ []) do
+    mods = validate_modifiers!(Keyword.get(opts, :modifiers, []))
+    window_id = window_id(runtime, opts)
+    {element, point, model} = locate!(runtime, window_id, target, @hover_checks, opts)
+
+    act(runtime, window_id, aimed(element, point, model), fn ->
+      input!(runtime, window_id, :move, point, modifiers: mods)
+    end)
+  end
+
+  @doc """
+  Moves the pointer to `target` (or `at: {dx, dy}` from its top-left) without the checks
+  `hover/3` waits for. With `button: "left"` the button counts as held, continuing a press
+  made with `down/3`.
+  """
+  @spec move(GenServer.server(), target(), keyword()) :: map()
+  def move(runtime, target, opts \\ []) do
+    pointer(
+      runtime,
+      :move,
+      target,
+      Keyword.take(opts, [:window, :button, :modifiers, :at, :timeout])
+    )
+  end
+
+  @doc """
+  Moves to `target` (or `at: {dx, dy}` from its top-left) and presses the button there
+  (and holds it; see `up/3`).
+  """
+  @spec down(GenServer.server(), target(), keyword()) :: map()
+  def down(runtime, target, opts \\ []) do
+    pointer(runtime, :down, target, Keyword.put_new(opts, :button, "left"))
+  end
+
+  @doc "Moves to `target` (or `at: {dx, dy}` from its top-left) with the button held and releases it there."
+  @spec up(GenServer.server(), target(), keyword()) :: map()
+  def up(runtime, target, opts \\ []) do
+    pointer(runtime, :up, target, Keyword.put_new(opts, :button, "left"))
+  end
+
+  defp pointer(runtime, kind, target, opts) do
+    press = pointer_opts(opts)
+    window_id = window_id(runtime, opts)
+    {element, point, model} = locate!(runtime, window_id, target, [], opts)
+
+    act(runtime, window_id, aimed(element, point, model), fn ->
+      if kind != :move,
+        do: input!(runtime, window_id, :move, point, Keyword.take(press, [:button]))
+
+      input!(runtime, window_id, kind, point, press)
+    end)
+  end
+
+  defp aimed(element, point, model) do
+    %{
+      target: element && Model.describe(element),
+      point: Tuple.to_list(point),
+      hit: hit(model, point)
+    }
+    |> Map.reject(fn {_key, value} -> is_nil(value) end)
+  end
+
+  defp press_opts(opts) do
+    [
+      button: to_string(Keyword.get(opts, :button, "left")),
+      modifiers: validate_modifiers!(Keyword.get(opts, :modifiers, []))
+    ]
+  end
+
+  defp pointer_opts(opts) do
+    opts
+    |> Keyword.take([:button, :modifiers])
+    |> Keyword.update(:button, nil, &to_string/1)
+    |> Keyword.update(:modifiers, nil, &validate_modifiers!/1)
+    |> Enum.reject(fn {_key, value} -> is_nil(value) end)
+  end
+
+  @doc """
+  Presses at `from`, moves to `to` in `:steps` moves (default 12, a frame apart) and
+  releases. Pass `from_at: {dx, dy}` or `to_at: {dx, dy}` to aim at an offset from either
+  element's top-left instead of its center.
+
+  When `to` is out of view in a scrollable area that also holds `from` (two rows of one
+  list), scrolling it into view first would scroll `from` away. So the drag starts at
+  `from` and, with the button held, the wheel scrolls the area under the pointer until
+  `to` is in view (a lazy list first scrolls to an item it doesn't draw yet), before
+  moving there and releasing; `scrolled` gives the area, its new `offset`, `max` and how
+  far it `moved`. Should `from` move anyway while `to` is brought into view, the press
+  aims at where it is now, or the drag fails saying where it went. If anything fails
+  while the button is held, it is released outside the window so no drag is left behind.
+  """
+  @spec drag(GenServer.server(), target(), target(), keyword()) :: map()
+  def drag(runtime, from, to, opts \\ []) do
+    window_id = window_id(runtime, opts)
+    from_at = opts[:from_at]
+    to_at = opts[:to_at]
+    from_opts = opts |> Keyword.drop([:from_at, :to_at, :at]) |> put_at(from_at)
+    to_opts = opts |> Keyword.drop([:from_at, :to_at, :at]) |> put_at(to_at)
+    {source, start, model} = locate!(runtime, window_id, from, @hover_checks, from_opts)
+    steps = max(Keyword.get(opts, :steps, 12), 1)
+
+    case shared_scroll_area(model, source, to) do
+      nil ->
+        {_target, finish, now} = locate!(runtime, window_id, to, [:visible, :stable], to_opts)
+        {start, model} = source_now!(now, source, from, from_at, to) || {start, model}
+
+        result =
+          act(runtime, window_id, %{from: Tuple.to_list(start), to: Tuple.to_list(finish)}, fn ->
+            input!(runtime, window_id, :move, start)
+
+            holding(runtime, window_id, fn ->
+              input!(runtime, window_id, :down, start, button: "left")
+              glide(runtime, window_id, start, finish, steps)
+              input!(runtime, window_id, :up, finish, button: "left")
+            end)
+          end)
+
+        drag_result(runtime, window_id, result, hit(model, start), finish)
+
+      area ->
+        scrolling_drag(runtime, window_id, {source, start, model, area}, to, steps, to_opts)
+    end
+  end
+
+  defp put_at(opts, nil), do: opts
+  defp put_at(opts, at), do: Keyword.put(opts, :at, at)
+
+  # The scrollable area `to` must be scrolled in to come into view (a lazy list's item it
+  # doesn't draw included), when that area holds `source` too (scrolling it moves both).
+  defp shared_scroll_area(_model, nil, _to), do: nil
+
+  defp shared_scroll_area(model, source, to) do
+    with {:scroll, area, _target} <- actionable(model, Locator.parse(to), [:visible], nil, nil),
+         true <- area.index in source.ancestors or Model.scroll_area(model, source) == area do
+      area
+    else
+      _not_shared -> nil
+    end
+  rescue
+    # A malformed `to`: locating it says so.
+    ArgumentError -> nil
+  end
+
+  # Where `source` is in `now`, after `to` was located (scrolled into view, perhaps):
+  # nil when it hasn't moved, `{point, now}` when it moved and still takes the press.
+  defp source_now!(_now, nil, _from, _from_at, _to), do: nil
+
+  defp source_now!(now, source, from, from_at, to) do
+    locator = same_source(source, Locator.parse(from))
+    brought = "when #{Locator.describe(Locator.parse(to))} was brought into view"
+
+    case Locator.one(now, locator) do
+      {:ok, %{} = element} ->
+        if same_place?(element, source),
+          do: nil,
+          else: moved_source!(now, locator, from_at, source, brought)
+
+      _gone ->
+        raise ArgumentError, "no drag: #{Model.describe(source)} went away #{brought}"
+    end
+  end
+
+  defp same_source(%{id: id}, _from) when is_binary(id), do: Locator.parse(%{test_id: id})
+  defp same_source(_source, from), do: from
+
+  defp same_place?(a, b) do
+    a
+    |> rect()
+    |> Tuple.to_list()
+    |> Enum.zip(Tuple.to_list(rect(b)))
+    |> Enum.all?(fn {p, q} -> abs(p - q) <= 0.5 end)
+  end
+
+  defp moved_source!(now, locator, from_at, source, brought) do
+    case actionable(now, locator, [:visible, :receives], nil, from_at) do
+      {:ok, _element, point} ->
+        {point, now}
+
+      {:scroll, area, _element} ->
+        raise ArgumentError,
+              "no drag: #{Model.describe(source)} scrolled out of view in " <>
+                "#{Model.describe(area)} #{brought}"
+
+      {:fail, _check, detail} ->
+        raise ArgumentError, "no drag: #{Model.describe(source)} moved #{brought}: #{detail}"
+    end
+  end
+
+  # Presses at `start`, then with the button held scrolls `area` until `to` is in view,
+  # moves to it and releases.
+  defp scrolling_drag(runtime, window_id, {source, start, model, area}, to, steps, to_opts) do
+    {x0, y0} = start
+    locator = Locator.parse(to)
+    # Past the drag threshold, toward `to`, so the source has taken the drag before
+    # anything under the pointer scrolls.
+    nudge = {x0, y0 + if(target_below?(model, locator, source), do: 6, else: -6)}
+
+    result =
+      act(runtime, window_id, %{from: Tuple.to_list(start)}, fn ->
+        input!(runtime, window_id, :move, start)
+
+        holding(runtime, window_id, fn ->
+          input!(runtime, window_id, :down, start, button: "left")
+          glide(runtime, window_id, start, nudge, 2)
+          {pointer, now} = scroll_held(runtime, window_id, locator, nudge, 0)
+
+          {_target, finish, _model} =
+            locate!(runtime, window_id, to, [:visible, :stable], to_opts)
+
+          glide(runtime, window_id, pointer, finish, steps)
+          input!(runtime, window_id, :up, finish, button: "left")
+          moved = Enum.find(now.elements, &(&1.index == area.index))
+
+          if area[:scroll] && moved[:scroll],
+            do: %{to: Tuple.to_list(finish), scrolled: scrolled(area, moved.scroll)},
+            else: %{to: Tuple.to_list(finish)}
+        end)
+      end)
+
+    drag_result(runtime, window_id, result, hit(model, start), List.to_tuple(result.to))
+  end
+
+  # An item a lazy list doesn't draw has no place yet: its position in the tree says.
+  defp target_below?(model, locator, source) do
+    case resolve(model, locator, [:visible]) do
+      {:ok, %{reveal: _} = target} -> target.index > source.index
+      {:ok, target} -> target.y > source.y
+      _unknown -> true
+    end
+  end
+
+  # Scrolls with the button held until the element `locator` names needs no scrolling:
+  # the wheel turns at `pointer` (over the area, else at its centre); a lazy list's item
+  # it doesn't draw is scrolled to first.
+  defp scroll_held(runtime, window_id, locator, pointer, turns) do
+    model = model(runtime, window_id)
+
+    case actionable(model, locator, [:visible], nil, nil) do
+      {:scroll, area, target} when turns >= @scroll_attempts ->
+        raise ArgumentError,
+              "#{Model.describe(target)} won't scroll into view in #{Model.describe(area)} " <>
+                "while the drag holds the button (#{turns} turns)"
+
+      {:scroll, area, %{reveal: _} = target} ->
+        scroll_step(runtime, window_id, model, area, target)
+        scroll_held(runtime, window_id, locator, pointer, turns + 1)
+
+      {:scroll, area, target} ->
+        at = if within_area?(pointer, area), do: pointer, else: Model.center(area)
+        if at != pointer, do: input!(runtime, window_id, :move, at, button: "left")
+        {dx, dy} = scroll_delta(area, target)
+        input!(runtime, window_id, :scroll, at, delta_x: -dx, delta_y: -dy)
+        settle_frame(runtime, window_id, @settle_ms)
+        scroll_held(runtime, window_id, locator, at, turns + 1)
+
+      # In view, or not to be had (locating it says why).
+      _scrolled ->
+        {pointer, model}
+    end
+  end
+
+  # Runs `fun` with the button held; if it fails, the button is released outside the
+  # window, where nothing takes a drop, before the error goes on.
+  defp holding(runtime, window_id, fun) do
+    fun.()
+  catch
+    kind, reason ->
+      release_outside(runtime, window_id)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp release_outside(runtime, window_id) do
+    for kind <- ["move", "up"],
+        do: Runtime.inject_input(runtime, window_id, %{kind: kind, x: -1, y: -1, button: "left"})
+  catch
+    # The runtime is gone with its display.
+    :exit, _reason -> :ok
+  end
+
+  # Moves with the button held from `from` to `to` in `steps` moves, a frame apart.
+  defp glide(runtime, window_id, {x0, y0}, {x1, y1}, steps) do
+    for step <- 1..steps do
+      point = {x0 + (x1 - x0) * step / steps, y0 + (y1 - y0) * step / steps}
+      input!(runtime, window_id, :move, point, button: "left")
+      settle_frame(runtime, window_id, 16)
+    end
+  end
+
+  defp drag_result(runtime, window_id, result, start_hit, finish) do
+    end_hit = hit(model(runtime, window_id), finish)
+
+    Map.merge(result, %{
+      start_hit: start_hit,
+      end_hit: end_hit
+    })
+  end
+
+  @doc """
+  Scrolls by `{dx, dy}` points with the pointer over `target` (positive `dy` scrolls down).
+  `modifiers:` are held while the wheel turns.
+
+  Over a scrollable collection reporting `scroll` (`GPUI.UI.virtual_collection/1`,
+  `GPUI.UI.virtual_list/1`, `GPUI.UI.tree/1`, `GPUI.UI.data_table/1`), it verifies where
+  the wheel took it: `scrolled` gives its `target`, `offset`, `max` and how far it `moved`
+  (`[0, 0]` when already at that end), raising when the area could scroll that way but its
+  offset did not follow `{dx, dy}`.
+  """
+  @spec scroll(GenServer.server(), target(), {number(), number()}, keyword()) :: map()
+  def scroll(runtime, target, {dx, dy}, opts \\ []) do
+    modifiers = validate_modifiers!(Keyword.get(opts, :modifiers, []))
+    window_id = window_id(runtime, opts)
+    {_element, point, model} = locate!(runtime, window_id, target, [], opts)
+    areas = model |> Model.stack(point) |> Enum.filter(& &1[:scroll])
+
+    result =
+      act(runtime, window_id, %{point: Tuple.to_list(point)}, fn ->
+        input!(runtime, window_id, :move, point)
+
+        input!(runtime, window_id, :scroll, point,
+          delta_x: -dx,
+          delta_y: -dy,
+          modifiers: modifiers
+        )
+      end)
+
+    if areas == [] or {dx, dy} == {0, 0} do
+      result
+    else
+      now = Map.new(model(runtime, window_id).elements, &{&1.index, &1})
+      Map.put(result, :scrolled, scrolled!(areas, now, {dx, dy}))
+    end
+  end
+
+  # Where the wheel took the areas under the pointer: the innermost one that moved must be
+  # where the delta takes it, and one that didn't move must have had no room to. How far
+  # it can scroll is as it is after the turn: a virtual list measures the items it brings
+  # into view as it goes.
+  defp scrolled!(areas, now, {dx, dy}) do
+    outcomes =
+      for area <- areas, %{scroll: %{} = after_scroll} <- [now[area.index]] do
+        {area, after_scroll, destination(area, after_scroll.max, {dx, dy})}
+      end
+
+    moved = Enum.find(outcomes, fn {area, now, _to} -> now.offset != area.scroll.offset end)
+    stuck = Enum.find(outcomes, fn {area, _now, to} -> not near?(area.scroll.offset, to) end)
+
+    case {moved, stuck, outcomes} do
+      {{area, now, expected}, _stuck, _outcomes} ->
+        unless near?(now.offset, expected) do
+          raise ArgumentError,
+                "scrolling #{Model.describe(area)} by #{inspect([dx, dy])} from " <>
+                  "#{inspect(area.scroll.offset)} took it to #{inspect(now.offset)}, " <>
+                  "not #{inspect(expected)} (it scrolls up to #{inspect(now.max)})"
+        end
+
+        scrolled(area, now)
+
+      {nil, {area, now, expected}, _outcomes} ->
+        raise ArgumentError,
+              "scrolling #{Model.describe(area)} by #{inspect([dx, dy])} left it at " <>
+                "#{inspect(now.offset)}; it should have reached #{inspect(expected)}"
+
+      {nil, nil, [{area, now, _expected} | _rest]} ->
+        scrolled(area, now)
+
+      {nil, nil, []} ->
+        nil
+    end
+  end
+
+  # Where a turn of the wheel takes `area`. An area that scrolls sideways too (`scroll_x`: a
+  # data table's columns) moves along the turn's larger axis; a vertical collection moves
+  # vertically, and a sideways turn scrolls it vertically too.
+  defp destination(%{scroll: %{offset: [x, y]}} = area, [max_x, max_y], {dx, dy}) do
+    cond do
+      "scroll_x" not in area.features -> [x, clamp(y + if(dy == 0, do: dx, else: dy), max_y)]
+      abs(dx) > abs(dy) -> [clamp(x + dx, max_x), y]
+      true -> [x, clamp(y + dy, max_y)]
+    end
+  end
+
+  defp scrolled(area, now) do
+    %{
+      target: Model.describe(area),
+      offset: now.offset,
+      max: now.max,
+      moved: Enum.zip_with(now.offset, area.scroll.offset, &(&1 - &2))
+    }
+  end
+
+  defp clamp(value, max), do: value |> max(0) |> min(max)
+
+  defp near?(offsets, expected),
+    do: offsets |> Enum.zip_with(expected, &(abs(&1 - &2) <= 1)) |> Enum.all?()
+
+  @doc """
+  Scrolls the scrollable areas holding `target` until it is in view; returns its bounds,
+  whether it is `visible` and, inside a scrollable collection that reports it, `scrolled`:
+  that area's `target`, `offset` and `max`. A target in an item a lazy collection
+  (`GPUI.UI.virtual_collection/1`, `GPUI.UI.virtual_list/1`, `GPUI.UI.tree/1`,
+  `GPUI.UI.data_table/1`) doesn't draw yet is reached too: the collection scrolls to that
+  item first.
+  """
+  @spec scroll_to(GenServer.server(), target(), keyword()) :: map()
+  def scroll_to(runtime, target, opts \\ []) do
+    window_id = window_id(runtime, opts)
+    {element, _point, model} = locate!(runtime, window_id, target, [:visible], opts)
+    result = %{target: Model.describe(element), bounds: bounds(element), visible: element.visible}
+
+    case Model.scroll_area(model, element) do
+      %{scroll: %{offset: offset, max: max}} = area ->
+        Map.put(result, :scrolled, %{target: Model.describe(area), offset: offset, max: max})
+
+      _none ->
+        result
+    end
+  end
+
+  @doc """
+  Presses a keystroke (`"enter"`, `"down"`, `"shift-tab"`, `"ctrl-s"`, `"cmd-s"`,
+  `"primary-s"`) through the window's key bindings and focused input. Options: `target:`
+  focuses that element first (as `focus/3`); `modifiers:` adds held modifiers
+  (`["shift", "primary"]`); `:window`; `:timeout`.
+
+  When a text-producing keystroke targets a masked input (or the focused element cannot be
+  determined within 200 ms), `:key` in the result is `"[masked]"`. Tab and Shift+Tab also
+  return `focused`: the element that has focus (`button "Save" #save`), `"nothing"`, or
+  `"unrecorded"`.
+  """
+  @spec press(GenServer.server(), String.t(), keyword()) :: map()
+  def press(runtime, keystroke, opts \\ []) when is_binary(keystroke) do
+    window_id = window_id(runtime, opts)
+    keystroke = keystroke(Keyword.get(opts, :modifiers, []), keystroke)
+    text_key? = text_producing_key?(keystroke)
+
+    focused_element =
+      if target = opts[:target] do
+        {_result, element} = focus_element(runtime, target, Keyword.put(opts, :window, window_id))
+        element
+      end
+
+    masking =
+      cond do
+        not text_key? -> :plain
+        focused_element != nil -> element_masking_value(focused_element)
+        true -> focus_masking(runtime, window_id, @masking_read_ms)
+      end
+
+    masked? = masking != :plain
+    secret_field = if text_key?, do: :key
+
+    result =
+      act(
+        runtime,
+        window_id,
+        %{key: keystroke},
+        fn -> input!(runtime, window_id, :key, {0, 0}, key: keystroke) end,
+        masked: masked?,
+        secret_field: secret_field
+      )
+
+    if keystroke |> String.split("-") |> List.last() == "tab",
+      do: Map.put(result, :focused, focused_name(model(runtime, window_id))),
+      else: result
+  end
+
+  defp focused_name(model) do
+    case focused_element(model) do
+      %{} = element -> Model.describe(element)
+      nil -> if model.focus, do: "unrecorded", else: "nothing"
+    end
+  end
+
+  defp keystroke(modifiers, key) do
+    names = modifiers |> validate_modifiers!() |> Enum.map(&keystroke_modifier/1)
+
+    {inline_mods, base_key} = split_keystroke(key)
+    inline_names = Enum.map(inline_mods, &keystroke_modifier/1)
+    Enum.join(names ++ inline_names ++ [base_key], "-")
+  end
+
+  defp keystroke_modifier("primary"), do: "secondary"
+  defp keystroke_modifier("control"), do: "ctrl"
+  defp keystroke_modifier("option"), do: "alt"
+  defp keystroke_modifier("command"), do: "cmd"
+  defp keystroke_modifier("platform"), do: "cmd"
+  defp keystroke_modifier(other), do: other
+
+  defp validate_modifiers!(modifiers) when is_list(modifiers) do
+    Enum.map(modifiers, fn modifier ->
+      name = modifier |> to_string() |> String.downcase()
+
+      if name in @modifiers do
+        name
+      else
+        raise ArgumentError,
+              "unknown modifier #{inspect(modifier)}; use any of #{Enum.join(@modifiers, ", ")}"
+      end
+    end)
+  end
+
+  defp validate_modifiers!(other) do
+    raise ArgumentError,
+          "modifiers must be a list of #{Enum.join(@modifiers, ", ")}; got #{inspect(other)}"
+  end
+
+  @doc """
+  Types `text` into the focused input, a keystroke per character as a keyboard would.
+  With `into: target` it clicks `target` first to focus it. On a masked input (or when the
+  focused element cannot be determined within 200 ms), `typed` in the result is
+  `"[masked]"`.
+  """
+  @spec type(GenServer.server(), String.t(), keyword()) :: map()
+  def type(runtime, text, opts \\ []) when is_binary(text) do
+    window_id = window_id(runtime, opts)
+
+    masking =
+      case opts[:into] do
+        nil ->
+          focus_masking(runtime, window_id, @masking_read_ms)
+
+        target ->
+          {_clicked, element} =
+            click_element(runtime, target, Keyword.put(opts, :window, window_id))
+
+          element_masking_value(element)
+      end
+
+    act(
+      runtime,
+      window_id,
+      %{typed: text},
+      fn -> type_characters(runtime, window_id, text) end,
+      masked: masking != :plain,
+      secret_field: :typed
+    )
+  end
+
+  # One character at a time, letting the application handle each before the next, as a
+  # person types: a controlled input re-renders its value between keystrokes.
+  defp type_characters(runtime, window_id, text) do
+    for character <- String.graphemes(text) do
+      input!(runtime, window_id, :text, {0, 0}, key: character)
+      settle_frame(runtime, window_id, 30)
+    end
+  end
+
+  @doc """
+  Replaces the text of the input `target` with `text`: focuses it, selects all, and types
+  `text` (a controlled input sees every keystroke, as from a keyboard). Waits until it is
+  visible, enabled and editable, and afterwards until it shows `text`; fails naming what
+  it shows instead when the application rewrote it. On a masked input, `filled` in the
+  result is `"[masked]"` and the value is never echoed in results or errors.
+  """
+  @spec fill(GenServer.server(), target(), String.t(), keyword()) :: map()
+  def fill(runtime, target, text, opts \\ []) when is_binary(text) do
+    window_id = window_id(runtime, opts)
+    checks = [:visible, :enabled, :editable]
+    {element, point, model} = locate!(runtime, window_id, target, checks, opts)
+    masked? = element[:masked] == true
+
+    result =
+      act(
+        runtime,
+        window_id,
+        Map.put(aimed(element, point, model), :filled, text),
+        fn ->
+          focus_for_typing(runtime, window_id, element, point)
+          input!(runtime, window_id, :key, {0, 0}, key: "secondary-a")
+          settle_frame(runtime, window_id, 30)
+
+          if text == "",
+            do: input!(runtime, window_id, :key, {0, 0}, key: "backspace"),
+            else: type_characters(runtime, window_id, text)
+        end,
+        masked: masked?,
+        secret_field: :filled
+      )
+
+    case {masked?, element.value} do
+      {true, _value} ->
+        result
+
+      {false, nil} ->
+        result
+
+      {false, _reports_its_value} ->
+        value =
+          await_value!(runtime, window_id, element, text, "fill", result[:masked] == true, opts)
+
+        if result[:masked] == true, do: result, else: Map.put(result, :value, value)
+    end
+  end
+
+  @doc "Empties the input `target`; as `fill(runtime, target, \"\")`."
+  @spec clear(GenServer.server(), target(), keyword()) :: map()
+  def clear(runtime, target, opts \\ []), do: fill(runtime, target, "", opts)
+
+  defp focus_for_typing(_runtime, _window_id, %{focused: true}, _point), do: :ok
+
+  defp focus_for_typing(runtime, window_id, element, point) do
+    case focus_by_id(runtime, window_id, element.id || "") do
+      :ok ->
+        :ok
+
+      {:error, :unsupported} ->
+        raise ArgumentError, "this display cannot inject input (not GPUI.Display.Native)"
+
+      {:error, _not_focusable} ->
+        # Not focusable by id: focus it as a person would, by clicking it.
+        click_at(runtime, window_id, point)
+        settle_frame(runtime, window_id, 30)
+    end
+  end
+
+  defp await_value!(runtime, window_id, element, wanted, action, masked?, opts) do
+    case poll(
+           runtime,
+           window_id,
+           opts,
+           fn model -> observe_same(model, element, :value) end,
+           &(&1 == wanted)
+         ) do
+      {:ok, value} ->
+        value
+
+      {:timeout, observed} ->
+        if masked? do
+          raise ArgumentError,
+                "#{action} #{Model.describe(element)}: value did not match [masked] " <>
+                  "(the application rewrote or refused the input?)"
+        else
+          raise ArgumentError,
+                "#{action} #{Model.describe(element)}: it shows #{inspect(observed)}, not " <>
+                  "#{inspect(wanted)} (the application rewrote or refused the input?)"
+        end
+    end
+  end
+
+  # The same element in a later layout (by id, else tree position).
+  defp same(model, element) do
+    Enum.find(model.elements, fn e ->
+      if element.id, do: e.id == element.id, else: e.index == element.index
+    end)
+  end
+
+  defp observe_same(model, element, key) do
+    case same(model, element) do
+      nil -> {:missing, "#{Model.describe(element)} is gone"}
+      found -> {:observed, Map.get(found, key)}
+    end
+  end
+
+  @doc """
+  Checks the checkbox or switch `target`: clicks it unless it is already checked, then
+  waits until it reads checked. Fails if it has no checked state or stays unchecked.
+  """
+  @spec check(GenServer.server(), target(), keyword()) :: map()
+  def check(runtime, target, opts \\ []), do: set_checked(runtime, target, true, opts)
+
+  @doc "Unchecks `target`; as `check/3`."
+  @spec uncheck(GenServer.server(), target(), keyword()) :: map()
+  def uncheck(runtime, target, opts \\ []), do: set_checked(runtime, target, false, opts)
+
+  defp set_checked(runtime, target, wanted, opts) do
+    window_id = window_id(runtime, opts)
+    {element, point, model} = locate!(runtime, window_id, target, @pointer_checks, opts)
+    word = if wanted, do: "checked", else: "unchecked"
+
+    case element && element.checked do
+      nil ->
+        raise ArgumentError,
+              "#{describe_target(element, target)} has no checked state " <>
+                "(a checkbox, a switch, or accessibility_checked)"
+
+      ^wanted ->
+        aimed(element, point, model)
+        |> Map.merge(%{checked: wanted, events: [], effect: no_action("already #{word}")})
+
+      _other ->
+        result =
+          act(runtime, window_id, aimed(element, point, model), fn ->
+            click_at(runtime, window_id, point)
+          end)
+
+        case poll(runtime, window_id, opts, &observe_same(&1, element, :checked), &(&1 == wanted)) do
+          {:ok, _checked} ->
+            Map.put(result, :checked, wanted)
+
+          {:timeout, observed} ->
+            raise ArgumentError,
+                  "clicking #{Model.describe(element)} didn't make it #{word} " <>
+                    "(it reads #{inspect(observed)}; handled #{result.effect.handled} events)"
+        end
+    end
+  end
+
+  defp click_at(runtime, window_id, point) do
+    input!(runtime, window_id, :move, point)
+    input!(runtime, window_id, :down, point, button: "left")
+    input!(runtime, window_id, :up, point, button: "left")
+  end
+
+  defp describe_target(nil, target), do: Locator.describe(target)
+  defp describe_target(element, _target), do: Model.describe(element)
+
+  defp no_action(verdict),
+    do: %{
+      handled: 0,
+      assigns_changed: [],
+      redrawn: false,
+      verdict: "no action: #{verdict}"
+    }
+
+  @doc """
+  Chooses `option` (its value or its label) in a select, combobox, tab bar, or radio
+  group `target`.
+
+  For a select or combobox, opens it with a click, moves to the option with the arrow
+  keys, confirms with enter, and succeeds once the application has handled the change
+  (reporting what the control shows after).
+
+  For tabs (`GPUI.UI.tabs/1`) or a radio group (`GPUI.UI.radio_group/1`), clicks that
+  option directly and waits until it is selected, failing naming what is selected instead.
+  Fails on a disabled option.
+  """
+  @spec select_option(GenServer.server(), target(), String.t(), keyword()) :: map()
+  def select_option(runtime, target, option, opts \\ []) when is_binary(option) do
+    window_id = window_id(runtime, opts)
+    {element, point, model} = locate!(runtime, window_id, target, @pointer_checks, opts)
+
+    unless element && element.type in [:ui_select, :ui_combobox, :ui_tabs, :ui_radio_group],
+      do:
+        raise(
+          ArgumentError,
+          "#{describe_target(element, target)} is no select, combobox, tabs, or radio group " <>
+            "(ui_select, ui_combobox, ui_tabs, ui_radio_group)"
+        )
+
+    options = Model.options(element)
+    chosen = chosen!(element, options, option)
+    aimed = Map.put(aimed(element, point, model), :selected, chosen)
+
+    cond do
+      chosen[:disabled] ->
+        raise ArgumentError,
+              "#{Model.describe(element)}: option #{inspect(chosen.label)} " <>
+                "(#{chosen.value}) is disabled and can't be chosen"
+
+      element.value == chosen.value ->
+        Map.merge(aimed, %{events: [], effect: no_action("already selected")})
+
+      element.type in [:ui_tabs, :ui_radio_group] ->
+        select_clickable_option(runtime, window_id, element, target, options, chosen, opts)
+
+      true ->
+        keys = arrow_keys(options, element.value, chosen) ++ ["enter"]
+
+        result =
+          act(runtime, window_id, aimed, fn ->
+            click_at(runtime, window_id, point)
+            settle_frame(runtime, window_id, @settle_ms)
+            Enum.each(keys, &press_key_step(runtime, window_id, &1))
+            # The choice's change event is handled before the action's events are read.
+            _ = Runtime.drain_events(runtime)
+          end)
+
+        chosen_result(runtime, window_id, element, chosen, result, opts)
+    end
+  end
+
+  defp select_clickable_option(runtime, window_id, element, target, options, chosen, opts) do
+    role = if element.type == :ui_tabs, do: "tab", else: "radio"
+    scope = if element.id, do: %{test_id: element.id}, else: target
+
+    nth =
+      options
+      |> Enum.filter(&(&1.label == chosen.label))
+      |> Enum.find_index(&(&1.value == chosen.value)) || 0
+
+    option_target = %{role: role, name: chosen.label, exact: true, within: scope, nth: nth}
+
+    {opt_element, opt_point, opt_model} =
+      locate!(runtime, window_id, option_target, @pointer_checks, opts)
+
+    aimed = Map.put(aimed(opt_element, opt_point, opt_model), :selected, chosen)
+
+    result =
+      act(runtime, window_id, aimed, fn ->
+        click_at(runtime, window_id, opt_point)
+      end)
+
+    case poll(
+           runtime,
+           window_id,
+           opts,
+           &observe_same(&1, element, :value),
+           &(&1 == chosen.value)
+         ) do
+      {:ok, value} ->
+        Map.put(result, :value, value)
+
+      {:timeout, observed} ->
+        raise ArgumentError,
+              "select_option #{Model.describe(element)}: clicking #{inspect(chosen.label)} " <>
+                "didn't select it; #{describe_selected(options, observed)} is selected instead"
+    end
+  end
+
+  defp describe_selected(_options, nil), do: "nothing"
+
+  defp describe_selected(options, value) do
+    case Enum.find(options, &(&1.value == value)) do
+      %{label: label, value: val} -> "#{inspect(label)} (#{val})"
+      nil -> inspect(value)
+    end
+  end
+
+  # The application got the choice: done, whether it shows it (a value) or keeps its
+  # own (an option that starts an action, or a choice it refuses).
+  defp chosen_result(runtime, window_id, element, chosen, result, opts) do
+    if Enum.any?(result.events, &chose?(&1, element, chosen)) do
+      {_observed, shown} = observe_same(model(runtime, window_id), element, :value)
+      result = Map.put(result, :value, shown)
+
+      if shown == chosen.value,
+        do: result,
+        else:
+          update_in(
+            result.effect.verdict,
+            &(&1 <>
+                "; the application kept #{inspect(shown)} (an option that starts an " <>
+                "action, or a choice it refuses)")
+          )
+    else
+      case poll(
+             runtime,
+             window_id,
+             opts,
+             &observe_same(&1, element, :value),
+             &(&1 == chosen.value)
+           ) do
+        {:ok, value} ->
+          Map.put(result, :value, value)
+
+        {:timeout, observed} ->
+          raise ArgumentError,
+                "select_option #{Model.describe(element)}: choosing #{inspect(chosen.label)} " <>
+                  "sent the application no change event; it shows #{inspect(observed)}"
+      end
+    end
+  end
+
+  defp chose?(event, element, chosen) do
+    event[:type] == :change and event[:value] == chosen.value and
+      event[:event] == (element.attrs[:"phx-change"] || event[:event])
+  end
+
+  defp chosen!(element, options, option) do
+    Enum.find(options, &(&1.value == option)) || Enum.find(options, &(&1.label == option)) ||
+      raise ArgumentError,
+            "#{Model.describe(element)} has no option #{inspect(option)}; options: " <>
+              Enum.map_join(options, ", ", &"#{inspect(&1.label)} (#{&1.value})")
+  end
+
+  # From the current option (the list opens on it; on none, down reaches the first). The
+  # arrow keys pass over disabled options: count the enabled ones.
+  defp arrow_keys(options, current, chosen) do
+    enabled = Enum.reject(options, & &1[:disabled])
+    to = Enum.find_index(enabled, &(&1 == chosen))
+
+    case Enum.find_index(options, &(&1.value == current)) do
+      nil ->
+        List.duplicate("down", to + 1)
+
+      at ->
+        before = options |> Enum.take(at) |> Enum.count(&(&1[:disabled] != true))
+        from = if Enum.at(options, at)[:disabled], do: before - 0.5, else: before
+
+        if to >= from,
+          do: List.duplicate("down", ceil(to - from)),
+          else: List.duplicate("up", ceil(from - to))
+    end
+  end
+
+  defp press_key_step(runtime, window_id, key) do
+    input!(runtime, window_id, :key, {0, 0}, key: key)
+    settle_frame(runtime, window_id, 30)
+  end
+
+  @doc """
+  Moves keyboard focus to `target` without clicking it (its focus handle, as the window
+  system would). Fails when it can't take focus.
+  """
+  @spec focus(GenServer.server(), target(), keyword()) :: map()
+  def focus(runtime, target, opts \\ []) do
+    {result, _element} = focus_element(runtime, target, opts)
+    result
+  end
+
+  defp focus_element(runtime, target, opts) do
+    window_id = window_id(runtime, opts)
+    {element, point, model} = locate!(runtime, window_id, target, [], opts)
+
+    unless element && element.id,
+      do: raise(ArgumentError, "#{describe_target(element, target)} has no id to focus it by")
+
+    result =
+      act(runtime, window_id, aimed(element, point, model), fn ->
+        case focus_by_id(runtime, window_id, element.id) do
+          :ok ->
+            :ok
+
+          {:error, :unsupported} ->
+            raise ArgumentError, "this display cannot inject input (not GPUI.Display.Native)"
+
+          {:error, _not_focusable} ->
+            raise ArgumentError, "#{Model.describe(element)} can't take keyboard focus"
+        end
+      end)
+
+    {result, element}
+  end
+
+  defp focus_by_id(runtime, window_id, id),
+    do: Runtime.inject_input(runtime, window_id, %{kind: "focus", x: 0, y: 0, key: id})
+
+  @doc "Takes keyboard focus away from whatever has it in the window."
+  @spec blur(GenServer.server(), keyword()) :: map()
+  def blur(runtime, opts \\ []) do
+    window_id = window_id(runtime, opts)
+    act(runtime, window_id, %{blurred: true}, fn -> input!(runtime, window_id, :blur, {0, 0}) end)
+  end
+
   @doc """
   Waits until `query` (a string or `GPUI.Inspector.Locator` selector, as for `find/3`)
   matches at least one laid-out element, or with `gone: true` matches none. Options:
@@ -440,6 +1484,13 @@ defmodule GPUI.Inspector do
     exact = assertion[:exact] == true or opts[:exact] == true
     {kind, expected, observe, holds?} = expectation(runtime, window_id, target, assertion, exact)
 
+    value_masking =
+      if kind == :value and expected != nil do
+        element_masking(runtime, window_id, target, @masking_read_ms)
+      else
+        :plain
+      end
+
     case poll(runtime, window_id, opts, observe, holds?) do
       {:ok, observed} ->
         passed(kind, expected, observed)
@@ -448,8 +1499,20 @@ defmodule GPUI.Inspector do
       {:timeout, observed} ->
         subject = if kind == :assigns, do: "assigns", else: Locator.describe(target)
 
+        final_masking =
+          if kind == :value and expected != nil and value_masking == :unknown do
+            element_masking(runtime, window_id, target, @masking_read_ms)
+          else
+            value_masking
+          end
+
+        shown_expected =
+          if kind == :value and expected != nil and final_masking != :plain,
+            do: "[masked]",
+            else: inspect(expected)
+
         raise ArgumentError,
-              "expect #{subject} #{kind} #{inspect(expected)} failed after " <>
+              "expect #{subject} #{kind} #{shown_expected} failed after " <>
                 "#{Keyword.get(opts, :timeout, @timeout)}ms; observed #{inspect(observed)}"
     end
   end
@@ -690,10 +1753,113 @@ defmodule GPUI.Inspector do
     |> Enum.map(&redact_event/1)
   end
 
-  defp redact_event(%{masked: true} = event),
+  defp redact_event(event, force? \\ false)
+
+  defp redact_event(%{masked: true} = event, _force?),
     do: event |> Map.replace(:value, "[masked]") |> Map.replace(:error, "[masked]")
 
-  defp redact_event(event), do: event
+  defp redact_event(event, true),
+    do: event |> Map.replace(:value, "[masked]") |> Map.replace(:error, "[masked]")
+
+  defp redact_event(event, false), do: event
+
+  # Whether `keystroke` produces text rather than being a navigation, submit, F key or
+  # non-Alt Ctrl/Cmd shortcut.
+  defp text_producing_key?(keystroke) when is_binary(keystroke) do
+    {mods, key} = split_keystroke(keystroke)
+    key = String.downcase(key)
+    alt? = "alt" in mods
+
+    shortcut? =
+      Enum.any?(mods, &(&1 in ~w(ctrl control cmd command super win secondary platform primary)))
+
+    key != "" and (alt? or (not shortcut? and key not in @non_text_keys and not f_key?(key)))
+  end
+
+  defp split_keystroke(keystroke), do: do_split_keystroke(keystroke, [])
+
+  defp do_split_keystroke(rest, mods) do
+    lower = String.downcase(rest)
+
+    case Enum.find(@modifiers, &String.starts_with?(lower, &1 <> "-")) do
+      nil ->
+        {Enum.reverse(mods), rest}
+
+      mod ->
+        norm = if mod == "option", do: "alt", else: mod
+        prefix_bytes = byte_size(mod) + 1
+        suffix = binary_part(rest, prefix_bytes, byte_size(rest) - prefix_bytes)
+
+        if suffix == "",
+          do: {Enum.reverse(mods), rest},
+          else: do_split_keystroke(suffix, [norm | mods])
+    end
+  end
+
+  defp f_key?("f" <> rest), do: match?({n, ""} when n in 1..24, Integer.parse(rest))
+  defp f_key?(_key), do: false
+
+  defp element_masking_value(%{masked: true}), do: :masked
+  defp element_masking_value(_element), do: :plain
+
+  defp element_masking(runtime, window_id, target, timeout) do
+    with {:ok, model} <- safe_model(runtime, window_id, timeout),
+         {:ok, element} <- Locator.one(model, target) do
+      element_masking_value(element)
+    else
+      _error -> :unknown
+    end
+  end
+
+  # Fails closed: returns `:plain` only when a non-masked element has focus or nothing in
+  # the window has focus; otherwise `:masked` or `:unknown` (treated as masked).
+  defp focus_masking(runtime, window_id, timeout) do
+    case safe_model(runtime, window_id, timeout) do
+      {:ok, model} ->
+        case focused_element(model) do
+          %{masked: true} -> :masked
+          %{} -> :plain
+          nil -> if model.focus, do: :unknown, else: :plain
+        end
+
+      :error ->
+        :unknown
+    end
+  end
+
+  defp safe_model(runtime, window_id, timeout) do
+    caller = self()
+    ref = make_ref()
+
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        result =
+          case Drawn.read(runtime, window_id, Drawn.budget(timeout)) do
+            {:ok, %{layout: %{} = layout, tree: tree}} -> {:ok, Model.build(layout, tree)}
+            _other -> :error
+          end
+
+        send(caller, {ref, result})
+      end)
+
+    receive do
+      {^ref, result} ->
+        Process.demonitor(monitor, [:flush])
+        result
+
+      {:DOWN, ^monitor, :process, ^pid, _reason} ->
+        :error
+    after
+      timeout ->
+        Process.exit(pid, :kill)
+        Process.demonitor(monitor, [:flush])
+        :error
+    end
+  end
+
+  defp focused_element(model) do
+    model.elements |> Enum.filter(&(&1.focused == true)) |> Enum.max_by(& &1.order, fn -> nil end)
+  end
 
   @doc """
   The window's root view assigns, returned as they are. Secrets the application keeps in
@@ -725,4 +1891,413 @@ defmodule GPUI.Inspector do
     do: Keyword.get_lazy(opts, :window, fn -> window(runtime, []).id end)
 
   defp bounds(element), do: Map.take(element, [:x, :y, :width, :height])
+
+  ## Actionability, input dispatch, and effects
+
+  # Waits until `target` passes `checks` (with `force: true`, until it exists) and returns
+  # `{element | nil, point, model}`: the element, where to aim at it, and the window then.
+  defp locate!(runtime, window_id, target, checks, opts) do
+    checks = if opts[:force], do: [], else: checks
+    at = opts[:at]
+    if at != nil, do: offset!(at)
+    timeout = Keyword.get(opts, :timeout, @timeout)
+    deadline = System.monotonic_time(:millisecond) + timeout
+    state = %{previous: nil, scrolls: 0, target: target, timeout: timeout, at: at}
+    await_actionable(runtime, window_id, Locator.parse(target), checks, deadline, state)
+  end
+
+  defp await_actionable(runtime, window_id, locator, checks, deadline, state) do
+    model = model(runtime, window_id, {deadline, state.timeout})
+
+    case actionable(model, locator, checks, state.previous, state.at) do
+      {:ok, element, point} ->
+        {element, point, model}
+
+      {:scroll, area, element} when state.scrolls < @scroll_attempts ->
+        scroll_step(runtime, window_id, model, area, element)
+        state = %{state | scrolls: state.scrolls + 1, previous: nil}
+        await_actionable(runtime, window_id, locator, checks, deadline, state)
+
+      {:scroll, area, element} ->
+        retry(
+          runtime,
+          window_id,
+          locator,
+          checks,
+          deadline,
+          state,
+          :visible,
+          "#{Model.describe(element)} won't scroll into view in #{Model.describe(area)}"
+        )
+
+      {:moving, previous} ->
+        # Stable means unmoved across two frames: have the window draw another.
+        _ = Runtime.request_frame(runtime)
+        state = %{state | previous: previous}
+
+        retry(
+          runtime,
+          window_id,
+          locator,
+          checks,
+          deadline,
+          state,
+          :stable,
+          "#{Locator.describe(state.target)} is still moving"
+        )
+
+      {:fail, check, detail} ->
+        retry(runtime, window_id, locator, checks, deadline, state, check, detail)
+    end
+  end
+
+  defp retry(runtime, window_id, locator, checks, deadline, state, check, detail) do
+    if System.monotonic_time(:millisecond) >= deadline do
+      raise ArgumentError,
+            "timed out after #{state.timeout}ms waiting for #{Locator.describe(state.target)} " <>
+              "to be #{check_word(check)}: #{detail}"
+    else
+      settle_frame(runtime, window_id, 16, {deadline, state.timeout})
+      await_actionable(runtime, window_id, locator, checks, deadline, state)
+    end
+  end
+
+  defp check_word(:attached), do: "there"
+  defp check_word(:visible), do: "visible"
+  defp check_word(:enabled), do: "enabled"
+  defp check_word(:editable), do: "editable"
+  defp check_word(:stable), do: "stable"
+  defp check_word(:receives), do: "the one receiving input there"
+
+  defp actionable(model, locator, checks, previous, at) do
+    case resolve(model, locator, checks) do
+      {:point, point} ->
+        if at != nil, do: raise(ArgumentError, "at: applies to an element target, not a point")
+        {:ok, nil, point}
+
+      {:error, message} ->
+        {:fail, :attached, message}
+
+      # In an item a lazy list doesn't draw: the list scrolls to it.
+      {:ok, %{reveal: %{collection: collection}} = element} ->
+        {:scroll, Enum.find(model.elements, &(&1.index == collection)), element}
+
+      {:ok, element} ->
+        point = aim_point(element, at)
+
+        Enum.find_value(checks, {:ok, element, point}, fn
+          :receives -> covered(element, model, point)
+          check -> failed(check, element, model, previous)
+        end)
+    end
+  end
+
+  defp aim_point(element, nil), do: Model.center(element)
+
+  defp aim_point(element, at) do
+    {dx, dy} = offset!(at)
+    {element.x + dx, element.y + dy}
+  end
+
+  defp offset!([x, y]) when is_number(x) and is_number(y), do: {x / 1, y / 1}
+  defp offset!({x, y}) when is_number(x) and is_number(y), do: {x / 1, y / 1}
+
+  defp offset!(other),
+    do:
+      raise(
+        ArgumentError,
+        "at offset must be {x, y} or [x, y] from the element's top-left, not #{inspect(other)}"
+      )
+
+  # Why `element` fails `check` now, or nil when it passes.
+  defp failed(:visible, element, model, _previous) do
+    cond do
+      area = needs_scroll(model, element) -> {:scroll, area, element}
+      not element.visible -> {:fail, :visible, hidden_reason(element, model)}
+      true -> nil
+    end
+  end
+
+  defp failed(:enabled, element, _model, _previous),
+    do: if(not element.enabled, do: {:fail, :enabled, "#{Model.describe(element)} is disabled"})
+
+  defp failed(:editable, element, _model, _previous) do
+    if element.editable != true,
+      do: {:fail, :editable, "#{Model.describe(element)} is no editable text input"}
+  end
+
+  # `previous` is the frame the element was last seen in and where: it is stable once a
+  # later frame has it in the same place (an animation moves it between frames, so two
+  # looks at one frame prove nothing).
+  defp failed(:stable, element, model, previous) do
+    place = rect(element)
+
+    case previous do
+      {frame, ^place} when model.frame > frame -> nil
+      {frame, ^place} -> {:moving, {frame, place}}
+      _other -> {:moving, {model.frame, place}}
+    end
+  end
+
+  defp covered(element, model, point) do
+    if cover = Model.covering(model, element, point) do
+      [x, y] = Enum.map(Tuple.to_list(point), &round/1)
+
+      {:fail, :receives,
+       "#{Model.describe(cover)} would take input at [#{x}, #{y}] instead of " <>
+         Model.describe(element)}
+    end
+  end
+
+  # The element `locator` names. An action that waits for its target to be visible also
+  # reaches what lazy collections don't draw (a virtual list's items far out of view,
+  # `Model.offstage/1`): when nothing drawn matches, and for an `nth` match, which counts
+  # every item, drawn or not, so it names the same item as the list scrolls.
+  defp resolve(model, locator, checks) do
+    drawn = Locator.one(model, locator)
+
+    with true <- :visible in checks,
+         true <- not match?({:ok, _}, drawn) or match?({:selector, %{nth: _}}, locator),
+         [_ | _] = offstage <- Model.offstage(model),
+         {:ok, _element} = found <-
+           Locator.one(%{model | elements: model.elements ++ offstage}, locator) do
+      found
+    else
+      _drawn_only -> drawn
+    end
+  end
+
+  # The scrollable area to scroll when `element` isn't wholly inside it (or, taller than
+  # it, isn't showing at all).
+  defp needs_scroll(model, element) do
+    with %{} = area <- Model.scroll_area(model, element) do
+      inside? =
+        element.y >= area.y - 0.5 and element.y + element.height <= area.y + area.height + 0.5 and
+          element.x >= area.x - 0.5 and element.x + element.width <= area.x + area.width + 0.5
+
+      showing? = Model.intersect(rect(element), rect(area)) != nil
+      too_big? = element.height > area.height or element.width > area.width
+      if not inside? and not (too_big? and showing?), do: area
+    end
+  end
+
+  defp rect(element), do: {element.x, element.y, element.width, element.height}
+
+  defp hidden_reason(element, model) do
+    {_x, _y, width, height} = model.viewport
+
+    cond do
+      element.width <= 0 or element.height <= 0 ->
+        "#{Model.describe(element)} has no size (#{element.width}×#{element.height})"
+
+      Model.intersect(rect(element), model.viewport) == nil ->
+        "#{Model.describe(element)} is outside the #{width}×#{height} window"
+
+      true ->
+        "#{Model.describe(element)} is clipped out of view by a container"
+    end
+  end
+
+  # Not drawn: its collection scrolls its item to the top of its view. The wheel would
+  # take a turn per few items, a virtual list measuring the items it passes.
+  defp scroll_step(runtime, window_id, model, area, %{reveal: _} = element) do
+    input!(runtime, window_id, :reveal, {0, 0},
+      key: area.id,
+      clicks: Model.item_position(model, element)
+    )
+
+    settle_frame(runtime, window_id, @settle_ms)
+  end
+
+  defp scroll_step(runtime, window_id, _model, area, element) do
+    {dx, dy} = scroll_delta(area, element)
+    center = {area.x + area.width / 2, area.y + area.height / 2}
+    input!(runtime, window_id, :move, center)
+    input!(runtime, window_id, :scroll, center, delta_x: -dx, delta_y: -dy)
+    settle_frame(runtime, window_id, @settle_ms)
+  end
+
+  # How far `area` scrolls to show `element` whole, with a margin of 8 points.
+  defp scroll_delta(area, element) do
+    {past(element.x, element.width, area.x, area.width),
+     past(element.y, element.height, area.y, area.height)}
+  end
+
+  defp past(start, _size, area_start, _area_size) when start < area_start,
+    do: start - area_start - 8
+
+  defp past(start, size, area_start, area_size) when start + size > area_start + area_size,
+    do: start + size - (area_start + area_size) + 8
+
+  defp past(_start, _size, _area_start, _area_size), do: 0
+
+  defp within_area?({x, y}, area),
+    do: x >= area.x and x < area.x + area.width and y >= area.y and y < area.y + area.height
+
+  defp input!(runtime, window_id, kind, {x, y}, opts \\ []) do
+    input =
+      Map.merge(
+        %{kind: Atom.to_string(kind), x: x, y: y},
+        Map.new(opts, fn
+          {:modifiers, mods} -> {:modifiers, validate_modifiers!(mods)}
+          other -> other
+        end)
+      )
+
+    case Runtime.inject_input(runtime, window_id, input) do
+      :ok ->
+        :ok
+
+      {:error, :unsupported} ->
+        raise ArgumentError, "this display cannot inject input (not GPUI.Display.Native)"
+
+      {:error, reason} ->
+        raise ArgumentError, "input #{kind} failed: #{inspect(reason)}"
+    end
+  end
+
+  # Runs the input, waits for the application to handle what it caused and the window to
+  # draw it, and returns `result` (with what the input returned, when a map) with the
+  # handled events and the effect.
+  defp act(runtime, window_id, result, fun, opts \\ []) do
+    collector = start_collector(runtime)
+    masked? = Keyword.get(opts, :masked, false)
+    secret_field = Keyword.get(opts, :secret_field)
+
+    try do
+      before = effect_probe(runtime, window_id)
+      returned = fun.()
+      settle_frame(runtime, window_id, @settle_ms)
+      raw_events = stop_collector(collector)
+      masked_event? = Enum.any?(raw_events, &(&1[:masked] == true))
+      redact_action? = masked? or (secret_field != nil and masked_event?)
+      events = Enum.map(raw_events, &redact_event(&1, redact_action?))
+      result = if is_map(returned), do: Map.merge(result, returned), else: result
+
+      result =
+        if redact_action? do
+          result
+          |> redact_secret_field(secret_field)
+          |> Map.put(:masked, true)
+        else
+          result
+        end
+
+      Map.merge(result, %{
+        events: events,
+        effect: effect(before, effect_probe(runtime, window_id), events)
+      })
+    after
+      stop_collector(collector)
+    end
+  end
+
+  defp redact_secret_field(result, nil), do: result
+
+  defp redact_secret_field(result, field) do
+    case Map.fetch(result, field) do
+      {:ok, value} when is_binary(value) -> Map.put(result, field, "[masked]")
+      _other -> result
+    end
+  end
+
+  # The events an action made the application handle, gathered by a process of their own:
+  # subscribing the caller would take runtime updates out of its mailbox (a test or view
+  # that subscribed itself) and end its own subscription afterwards.
+  defp start_collector(runtime) do
+    caller = self()
+    ref = make_ref()
+
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        Process.monitor(caller)
+        :ok = Runtime.subscribe(runtime)
+        send(caller, {ref, :subscribed})
+        gather(GenServer.whereis(runtime), ref, [])
+      end)
+
+    receive do
+      {^ref, :subscribed} ->
+        Process.demonitor(monitor, [:flush])
+        {pid, ref}
+
+      {:DOWN, ^monitor, :process, ^pid, reason} ->
+        exit({:inspector_collector, reason})
+    end
+  end
+
+  defp gather(source, ref, batches) do
+    receive do
+      {:gpui, ^source, %GPUI.Runtime.Update{events: events}} ->
+        gather(source, ref, [events | batches])
+
+      {^ref, :stop, caller} ->
+        # Updates already sent before the stop request are in the mailbox ahead of it.
+        send(caller, {ref, :events, batches |> Enum.reverse() |> Enum.concat()})
+
+      # The caller is gone without stopping it.
+      {:DOWN, _monitor, :process, _caller, _reason} ->
+        :ok
+    end
+  end
+
+  # The collected events; later calls (the `after` clean-up) return [] once it stopped.
+  defp stop_collector({pid, ref}) do
+    if Process.alive?(pid) do
+      monitor = Process.monitor(pid)
+      send(pid, {ref, :stop, self()})
+
+      receive do
+        {^ref, :events, events} ->
+          Process.demonitor(monitor, [:flush])
+          events
+
+        {:DOWN, ^monitor, :process, ^pid, _reason} ->
+          []
+      end
+    else
+      []
+    end
+  end
+
+  defp effect_probe(runtime, window_id) do
+    assigns = window(runtime, window: window_id).root.assigns
+
+    frame =
+      case Runtime.frame_token(runtime, window_id) do
+        {:ok, generation} -> generation
+        _unavailable -> nil
+      end
+
+    {assigns, frame}
+  end
+
+  defp effect({assigns_before, frame_before}, {assigns_after, frame_after}, events) do
+    changed =
+      for key <- Enum.uniq(Map.keys(assigns_before) ++ Map.keys(assigns_after)),
+          Map.get(assigns_before, key) != Map.get(assigns_after, key),
+          do: key
+
+    redrawn = frame_before != nil and frame_after != frame_before
+
+    %{
+      handled: length(events),
+      assigns_changed: Enum.sort(changed),
+      redrawn: redrawn,
+      verdict:
+        cond do
+          changed != [] -> "changed state"
+          events != [] -> "handled, no state change"
+          # A control's own state (a dropdown opening, hover) redraws without telling the app.
+          redrawn -> "no app event; the window redrew (a control's own change or hover)"
+          true -> "no effect: nothing handled"
+        end
+    }
+  end
+
+  defp settle_frame(runtime, window_id, ms) do
+    Process.sleep(ms)
+    _ = Drawn.await_frame(runtime, window_id, Drawn.budget(@timeout))
+    :ok
+  end
 end

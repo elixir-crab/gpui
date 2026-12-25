@@ -16,6 +16,12 @@
   `find/3`, `at/3`, `aria_snapshot/2`, `wait_for/3`, `expect/4`, `events/2`,
   `assigns/2`), `GPUI.Inspector.Locator`, and optional `c:GPUI.Display.inspect_layout/2`
   and `GPUI.Runtime.inspect_layout/2` callbacks.
+- Add mouse, wheel, keyboard, focus, and control actions to `GPUI.Inspector` (`click/3`,
+  `dblclick/3`, `hover/3`, `move/3`, `down/3`, `up/3`, `drag/4`, `scroll/4`,
+  `scroll_to/3`, `press/3`, `type/3`, `fill/4`, `clear/3`, `focus/3`, `blur/2`,
+  `check/3`, `uncheck/3`, `select_option/4`), actionability waiting and `effect`
+  summaries, masked-input redaction, and optional `c:GPUI.Display.inject_input/3` and
+  `GPUI.Runtime.inject_input/3` callbacks.
 
 ## 0.2.0-rc.1 - 2026-09-02
 

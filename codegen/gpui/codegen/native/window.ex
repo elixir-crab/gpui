@@ -140,6 +140,18 @@ defmodule GPUI.Codegen.Native.Window do
     draw_window_impl(nif_env(), runtime, window_id)
   end
 
+  @nif schedule: :dirty_io
+  @spec inject_input(
+          R.resource(RuntimeResource.t()),
+          R.u64(),
+          [String.t()],
+          [R.f64()],
+          [String.t()]
+        ) :: R.nif_result(term())
+  defnif inject_input(runtime, window_id, names, numbers, modifiers) do
+    inject_input_impl(nif_env(), runtime, window_id, names, numbers, modifiers)
+  end
+
   @type root :: %{
           required(:tree) => term()
         }

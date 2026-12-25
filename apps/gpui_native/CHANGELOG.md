@@ -23,6 +23,9 @@
   truncation detection, dialog layer recording, and pre-order tree-position numbering
   across nested components and lazy collections. A window that other windows cover is
   drawn when it is read (`GPUI.Display.Native.draw_window/2`).
+- Add native input injection (`inject_input` NIF and `GPUI.Display.Native.inject_input/3`)
+  dispatching pointer, wheel, keyboard, focus, blur, and lazy-collection reveal actions
+  through GPUI's window event pipeline.
 
 ### Compatibility
 

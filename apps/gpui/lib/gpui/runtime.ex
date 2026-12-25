@@ -159,6 +159,15 @@ defmodule GPUI.Runtime do
   def draw_window(runtime, window_id),
     do: GenServer.call(runtime, {:draw_window, window_id}, @call_timeout)
 
+  @doc """
+  Injects a mouse, wheel, keyboard, focus, blur, or reveal input into a window through the
+  display's event pipeline (see `GPUI.Inspector`).
+  """
+  @spec inject_input(GenServer.server(), pos_integer(), map()) :: :ok | {:error, term()}
+  def inject_input(runtime, window_id, input)
+      when is_integer(window_id) and window_id > 0 and is_map(input),
+      do: GenServer.call(runtime, {:inject_input, window_id, input}, @call_timeout)
+
   @impl GenServer
   def init(opts) do
     app = Keyword.fetch!(opts, :app)
@@ -382,6 +391,19 @@ defmodule GPUI.Runtime do
         state.display,
         call,
         [window_id],
+        from
+      )
+
+    {:noreply, state}
+  end
+
+  def handle_call({:inject_input, window_id, input}, from, state) do
+    :ok =
+      GPUI.Display.Support.reply_from_display(
+        state.display_module,
+        state.display,
+        :inject_input,
+        [window_id, input],
         from
       )
 

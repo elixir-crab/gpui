@@ -54,10 +54,18 @@ defmodule GPUI.Display do
   """
   @callback draw_window(GenServer.server(), pos_integer()) :: :ok | {:error, term()}
 
+  @doc """
+  Dispatches a mouse, wheel, keyboard, focus, blur, or lazy-collection reveal input
+  through the display window's own event pipeline, for `GPUI.Inspector`. Positions are
+  window content coordinates in points.
+  """
+  @callback inject_input(GenServer.server(), pos_integer(), map()) :: :ok | {:error, term()}
+
   @optional_callbacks await_frame: 3,
                       frame_token: 2,
                       await_frame_after: 4,
                       presentation_capabilities: 1,
                       inspect_layout: 2,
-                      draw_window: 2
+                      draw_window: 2,
+                      inject_input: 3
 end

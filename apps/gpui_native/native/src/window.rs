@@ -16,7 +16,7 @@ pub(crate) struct CommandBinding {
 /// The operating system whose shortcut conventions `secondary-` follows. The NIF
 /// only runs native hosts, so the build target decides it.
 #[cfg(feature = "real-gpui")]
-fn host_os() -> gpui::OperatingSystem {
+pub(crate) fn host_os() -> gpui::OperatingSystem {
     if cfg!(target_os = "macos") {
         gpui::OperatingSystem::Mac
     } else if cfg!(target_os = "windows") {
@@ -454,6 +454,9 @@ fn acknowledge_frame(
         generation,
     );
     let window_state = root.window_state.clone();
+    let is_content = root.inspect_layer == crate::inspect::CONTENT_LAYER;
+    let clear_runtime = root.runtime.clone();
+    let window_id = root.window_id;
     let barrier = gpui::canvas(
         move |_bounds, window, _cx| {
             let generation = window_state.requested_generation.load(Ordering::Acquire);
@@ -466,7 +469,12 @@ fn acknowledge_frame(
                 complete_frame(&window_state, generation, frame_generation)
             });
         },
-        |_bounds, _prepaint, _window, _cx| {},
+        move |_bounds, _prepaint, _window, _cx| {
+            // Drop any reveal targeting a collection that did not render in this frame.
+            if is_content {
+                clear_runtime.inspector.clear_reveals(window_id);
+            }
+        },
     )
     .absolute()
     .size_full();
@@ -591,6 +599,12 @@ pub(crate) enum WindowCommand {
     Draw {
         runtime_id: u64,
         window_id: u64,
+        reply: WindowCommandReply,
+    },
+    Inject {
+        runtime_id: u64,
+        window_id: u64,
+        inputs: Vec<crate::inspect::InjectedAction>,
         reply: WindowCommandReply,
     },
     ShutdownRuntime {
@@ -797,6 +811,15 @@ fn handle_window_command(
             reply,
         } => {
             let result = draw_gpui_window(windows, (runtime_id, window_id), cx);
+            send_reply(reply, result);
+        }
+        WindowCommand::Inject {
+            runtime_id,
+            window_id,
+            inputs,
+            reply,
+        } => {
+            let result = inject_gpui_input(windows, (runtime_id, window_id), inputs, cx);
             send_reply(reply, result);
         }
         WindowCommand::ShutdownRuntime { runtime_id, reply } => {
@@ -1036,6 +1059,107 @@ fn await_gpui_frame_after(
         generation.saturating_add(1),
         reply,
     );
+}
+
+/// The window's content bounds in window coordinates: upstream windows draw from
+/// `(0, 0)` across the full viewport.
+#[cfg(feature = "real-gpui")]
+pub(crate) fn content_bounds(window: &gpui::Window) -> gpui::Bounds<gpui::Pixels> {
+    gpui::Bounds {
+        origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+        size: window.viewport_size(),
+    }
+}
+
+/// Reports the modifier keys held, as a platform does around a keystroke. Not around pointer
+/// input: those events carry their modifiers, and GPUI takes a modifier pressed and released
+/// with no key between for a keystroke of its own, which can trigger a binding.
+#[cfg(feature = "real-gpui")]
+fn dispatch_modifiers(window: &mut gpui::Window, modifiers: gpui::Modifiers, cx: &mut gpui::App) {
+    window.dispatch_event(
+        gpui::PlatformInput::ModifiersChanged(gpui::ModifiersChangedEvent {
+            modifiers,
+            capslock: gpui::Capslock { on: false },
+        }),
+        cx,
+    );
+}
+
+#[cfg(feature = "real-gpui")]
+fn inject_gpui_input(
+    windows: &HashMap<WindowKey, ManagedWindow>,
+    key: WindowKey,
+    inputs: Vec<crate::inspect::InjectedAction>,
+    cx: &mut gpui::App,
+) -> Result<(), String> {
+    use crate::inspect::InjectedAction;
+
+    let window = windows
+        .get(&key)
+        .ok_or_else(|| "unknown_window".to_string())?;
+    let runtime = window.runtime.clone();
+    let view = window.view.clone();
+    let handle: gpui::AnyWindowHandle = window.handle.into();
+    handle
+        .update(cx, |_root, native_window, cx| {
+            for input in inputs {
+                match input {
+                    InjectedAction::Platform(input) => {
+                        let input = crate::inspect::to_window_position(
+                            input,
+                            content_bounds(native_window).origin,
+                        );
+                        native_window.dispatch_event(input, cx);
+                    }
+                    // Pressed and released, as a keyboard does: a focused button activates
+                    // on the release of Enter or Space. The release runs on a later turn of
+                    // the main loop, as the platform's does, once what the press started
+                    // (a text field's edit) has run.
+                    InjectedAction::Keystroke(keystroke) => {
+                        let has_modifiers = keystroke.modifiers != gpui::Modifiers::none();
+                        if has_modifiers {
+                            dispatch_modifiers(native_window, keystroke.modifiers, cx);
+                        }
+                        native_window.dispatch_keystroke(keystroke.clone(), cx);
+                        native_window
+                            .spawn(cx, async move |cx| {
+                                let _ = cx.update(|window, cx| {
+                                    window.dispatch_event(
+                                        gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                                        cx,
+                                    );
+                                    if has_modifiers {
+                                        dispatch_modifiers(window, gpui::Modifiers::none(), cx);
+                                    }
+                                });
+                            })
+                            .detach();
+                    }
+                    InjectedAction::Focus(id) => {
+                        let focus = runtime
+                            .focus_handles
+                            .lock()
+                            .ok()
+                            .and_then(|handles| handles.get(&(key.1, id.clone())).cloned())
+                            .ok_or_else(|| format!("not_focusable: {id}"))?;
+                        focus.focus(native_window, cx);
+                    }
+                    InjectedAction::Blur => native_window.blur(cx),
+                    // The collection scrolls when it next renders.
+                    InjectedAction::Reveal {
+                        collection,
+                        position,
+                    } => {
+                        runtime
+                            .inspector
+                            .request_reveal(key.1, collection, position);
+                        view.update(cx, |_root, cx| cx.notify());
+                    }
+                }
+            }
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?
 }
 
 #[cfg(feature = "real-gpui")]

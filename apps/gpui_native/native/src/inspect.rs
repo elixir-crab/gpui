@@ -1,6 +1,7 @@
-//! Read-only layout inspection of running windows (`GPUI.Inspector`): where each element
-//! was laid out in the last complete frame, its paint order, interactive features, text
-//! runs, and scroll state where supported.
+//! Layout inspection and input injection for running windows (`GPUI.Inspector`): where
+//! each element was laid out in the last complete frame, its paint order, interactive
+//! features, text runs, and scroll state where supported, plus mouse, wheel, keyboard,
+//! focus, and lazy-list reveal input dispatched through GPUI's own event pipeline.
 //!
 //! Layout recording is off until the first `inspect_layout` call, so a window that nobody
 //! inspects pays nothing. While on, every container, text run, image, input, and control
@@ -217,6 +218,11 @@ pub(crate) type LayerKey = (u64, u64);
 pub(crate) struct Inspector {
     enabled: AtomicBool,
     layers: Mutex<HashMap<LayerKey, WindowLayout>>,
+    /// Guarded by an atomic flag so collections pay no lock cost when no reveal is pending.
+    has_reveals: AtomicBool,
+    /// One-shot item reveals requested by `scroll_to` for lazily rendered collections,
+    /// keyed by `(window_id, collection_id)`.
+    reveals: Mutex<HashMap<(u64, String), usize>>,
 }
 
 /// A published layout: the frame number, the window's content size in points, its
@@ -235,6 +241,8 @@ impl Inspector {
         Self {
             enabled: AtomicBool::new(false),
             layers: Mutex::new(HashMap::new()),
+            has_reveals: AtomicBool::new(false),
+            reveals: Mutex::new(HashMap::new()),
         }
     }
 
@@ -362,6 +370,7 @@ impl Inspector {
                 layout.frame += 1;
             }
         }
+        self.clear_reveals(window_id);
     }
 
     pub(crate) fn snapshot(&self, window_id: u64) -> Option<WindowSnapshot> {
@@ -404,6 +413,50 @@ impl Inspector {
         if let Ok(mut layers) = self.layers.lock() {
             layers.retain(|(id, _layer), _layout| *id != window_id);
         }
+        self.clear_reveals(window_id);
+    }
+
+    /// Drops any unconsumed reveal requests for `window_id` once a frame has drawn, so a
+    /// reveal for a missing collection cannot act on a later one and subsequent frames take
+    /// no lock.
+    pub(crate) fn clear_reveals(&self, window_id: u64) {
+        if !self.has_reveals.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut reveals) = self.reveals.lock() {
+            reveals.retain(|(id, _collection), _position| *id != window_id);
+            if reveals.is_empty() {
+                self.has_reveals.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_reveals(&self) -> bool {
+        self.has_reveals.load(Ordering::Acquire)
+    }
+
+    /// Asks the lazy collection `collection` in `window_id` to scroll item `position`
+    /// into view when it next renders.
+    pub(crate) fn request_reveal(&self, window_id: u64, collection: String, position: usize) {
+        if let Ok(mut reveals) = self.reveals.lock() {
+            reveals.insert((window_id, collection), position);
+            self.has_reveals.store(true, Ordering::Release);
+        }
+    }
+
+    /// Consumes a pending reveal request for `collection` in `window_id`, if any.
+    #[cfg(any(feature = "components", test))]
+    pub(crate) fn take_reveal(&self, window_id: u64, collection: &str) -> Option<usize> {
+        if !self.has_reveals.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut reveals = self.reveals.lock().ok()?;
+        let position = reveals.remove(&(window_id, collection.to_string()));
+        if reveals.is_empty() {
+            self.has_reveals.store(false, Ordering::Release);
+        }
+        position
     }
 
     /// A dialog closed: its content is no longer on screen.
@@ -808,6 +861,209 @@ struct InspectLayout {
     generation: u64,
 }
 
+/// Decoded input request passed from Elixir into `platform_inputs`.
+pub(crate) struct InjectedInput {
+    pub(crate) kind: String,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) button: String,
+    pub(crate) modifiers: Vec<String>,
+    pub(crate) key: String,
+    pub(crate) delta_x: f64,
+    pub(crate) delta_y: f64,
+    pub(crate) clicks: usize,
+}
+
+/// A native window action produced from an `InjectedInput`.
+pub(crate) enum InjectedAction {
+    Platform(gpui::PlatformInput),
+    Keystroke(gpui::Keystroke),
+    Focus(String),
+    Blur,
+    Reveal { collection: String, position: usize },
+}
+
+fn mouse_button(name: &str) -> Option<gpui::MouseButton> {
+    match name {
+        "left" => Some(gpui::MouseButton::Left),
+        "right" => Some(gpui::MouseButton::Right),
+        "middle" => Some(gpui::MouseButton::Middle),
+        _ => None,
+    }
+}
+
+fn modifiers(names: &[String]) -> Result<gpui::Modifiers, String> {
+    let mut modifiers = gpui::Modifiers::default();
+    for name in names {
+        match name.to_ascii_lowercase().as_str() {
+            "shift" => modifiers.shift = true,
+            "alt" | "option" => modifiers.alt = true,
+            "ctrl" | "control" => modifiers.control = true,
+            "cmd" | "command" | "platform" | "super" | "win" => modifiers.platform = true,
+            "primary" | "secondary" => {
+                if crate::window::host_os() == gpui::OperatingSystem::Mac {
+                    modifiers.platform = true;
+                } else {
+                    modifiers.control = true;
+                }
+            }
+            "fn" => modifiers.function = true,
+            _ => return Err(format!("unknown_modifier: {name}")),
+        }
+    }
+    Ok(modifiers)
+}
+
+/// Converts `input` into the GPUI events or window actions to dispatch: pointer moves,
+/// button presses and releases, wheel scroll, keystrokes, typed text, focus, blur, or a
+/// lazy-collection reveal.
+pub(crate) fn platform_inputs(input: &InjectedInput) -> Result<Vec<InjectedAction>, String> {
+    use InjectedAction::Platform;
+
+    let position = gpui::point(gpui::px(input.x as f32), gpui::px(input.y as f32));
+    let held = modifiers(&input.modifiers)?;
+    let button = mouse_button(&input.button);
+    let click_count = input.clicks.max(1);
+
+    match input.kind.as_str() {
+        "move" => Ok(vec![Platform(gpui::PlatformInput::MouseMove(
+            gpui::MouseMoveEvent {
+                position,
+                pressed_button: button,
+                modifiers: held,
+            },
+        ))]),
+        "down" => Ok(vec![Platform(gpui::PlatformInput::MouseDown(
+            gpui::MouseDownEvent {
+                button: button.unwrap_or(gpui::MouseButton::Left),
+                position,
+                modifiers: held,
+                click_count,
+                first_mouse: false,
+            },
+        ))]),
+        "up" => Ok(vec![Platform(gpui::PlatformInput::MouseUp(
+            gpui::MouseUpEvent {
+                button: button.unwrap_or(gpui::MouseButton::Left),
+                position,
+                modifiers: held,
+                click_count,
+            },
+        ))]),
+        "scroll" => Ok(vec![Platform(gpui::PlatformInput::Scroll(
+            gpui::ScrollEvent {
+                position,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(
+                    gpui::px(input.delta_x as f32),
+                    gpui::px(input.delta_y as f32),
+                )),
+                modifiers: held,
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            },
+        ))]),
+        "key" if input.key.trim().is_empty() => Err("a key needs a keystroke".to_string()),
+        "key" => {
+            let keystroke = gpui::Keystroke::parse_with_os(&input.key, crate::window::host_os())
+                .map_err(|_| format!("invalid_keystroke: {}", input.key))?;
+            Ok(vec![InjectedAction::Keystroke(keystroke)])
+        }
+        "text" => Ok(input.key.chars().map(typed_keystroke).collect()),
+        "focus" if input.key.is_empty() => Err("focus needs an element id".to_string()),
+        "focus" => Ok(vec![InjectedAction::Focus(input.key.clone())]),
+        "blur" => Ok(vec![InjectedAction::Blur]),
+        "reveal" if input.key.is_empty() => Err("reveal needs a collection id".to_string()),
+        "reveal" => Ok(vec![InjectedAction::Reveal {
+            collection: input.key.clone(),
+            position: input.clicks,
+        }]),
+        other => Err(format!("unknown_input_kind: {other}")),
+    }
+}
+
+/// Converts `input` from window content coordinates (origin at `content`, see
+/// `crate::window::content_bounds`) to GPUI window coordinates once at dispatch time.
+pub(crate) fn to_window_position(
+    mut input: gpui::PlatformInput,
+    content: gpui::Point<gpui::Pixels>,
+) -> gpui::PlatformInput {
+    match &mut input {
+        gpui::PlatformInput::MouseDown(event) => event.position += content,
+        gpui::PlatformInput::MouseUp(event) => event.position += content,
+        gpui::PlatformInput::MouseMove(event) => event.position += content,
+        gpui::PlatformInput::Scroll(event) => event.position += content,
+        _ => {}
+    }
+    input
+}
+
+/// The keystroke typing `character` produces.
+fn typed_keystroke(character: char) -> InjectedAction {
+    let keystroke = match character {
+        '\n' => gpui::Keystroke::parse("enter").expect("enter is a keystroke"),
+        '\t' => gpui::Keystroke::parse("tab").expect("tab is a keystroke"),
+        ' ' => gpui::Keystroke {
+            modifiers: gpui::Modifiers::default(),
+            key: "space".into(),
+            key_char: Some(" ".into()),
+        },
+        character => gpui::Keystroke {
+            modifiers: gpui::Modifiers {
+                shift: character.is_uppercase(),
+                ..Default::default()
+            },
+            key: character.to_lowercase().to_string(),
+            key_char: Some(character.to_string()),
+        },
+    };
+    InjectedAction::Keystroke(keystroke)
+}
+
+/// `names` is `[kind, button, key]` and `numbers` is `[x, y, delta_x, delta_y, clicks]`
+/// (the NIF boundary takes them packed to keep its arity small).
+pub(crate) fn inject_input_impl<'a>(
+    env: Env<'a>,
+    runtime: ResourceArc<RuntimeResource>,
+    window_id: u64,
+    names: Vec<String>,
+    numbers: Vec<f64>,
+    modifiers: Vec<String>,
+) -> NifResult<Term<'a>> {
+    let (Ok([kind, button, key]), Ok([x, y, delta_x, delta_y, clicks])) = (
+        <[String; 3]>::try_from(names),
+        <[f64; 5]>::try_from(numbers),
+    ) else {
+        return Err(rustler::Error::BadArg);
+    };
+    let input = InjectedInput {
+        kind,
+        x,
+        y,
+        button,
+        modifiers,
+        key,
+        delta_x,
+        delta_y,
+        clicks: clicks as usize,
+    };
+    let inputs = match platform_inputs(&input) {
+        Ok(inputs) => inputs,
+        Err(reason) => return Ok((atoms::error(), reason).encode(env)),
+    };
+    let (reply, receiver) = std::sync::mpsc::sync_channel(1);
+    let command = WindowCommand::Inject {
+        runtime_id: runtime.id,
+        window_id,
+        inputs,
+        reply,
+    };
+
+    encode_command_result(
+        env,
+        execute_window_command(&runtime, command, receiver).map(|()| atoms::ok()),
+    )
+}
+
 #[cfg(all(test, feature = "real-gpui"))]
 mod tests {
     use super::*;
@@ -1046,5 +1302,299 @@ mod tests {
         );
         assert_eq!(list.scroll, Some(vec![0.0, 24.0, 0.0, 500.0]));
         assert_eq!(snap.elements[1].scroll, None);
+    }
+
+    fn input(kind: &str) -> InjectedInput {
+        InjectedInput {
+            kind: kind.to_string(),
+            x: 0.0,
+            y: 0.0,
+            button: String::new(),
+            modifiers: Vec::new(),
+            key: String::new(),
+            delta_x: 0.0,
+            delta_y: 0.0,
+            clicks: 0,
+        }
+    }
+
+    #[test]
+    fn modifiers_map_aliases_and_reject_unknown_names() {
+        let parsed = modifiers(&[
+            "shift".to_string(),
+            "option".to_string(),
+            "control".to_string(),
+            "command".to_string(),
+            "fn".to_string(),
+        ])
+        .expect("modifier aliases");
+        assert!(parsed.shift);
+        assert!(parsed.alt);
+        assert!(parsed.control);
+        assert!(parsed.platform);
+        assert!(parsed.function);
+
+        for platform_alias in ["cmd", "command", "platform", "super", "win"] {
+            let m = modifiers(&[platform_alias.to_string()]).expect(platform_alias);
+            assert!(m.platform, "expected platform for {platform_alias}");
+        }
+
+        for alt_alias in ["alt", "option"] {
+            let m = modifiers(&[alt_alias.to_string()]).expect(alt_alias);
+            assert!(m.alt, "expected alt for {alt_alias}");
+        }
+
+        for ctrl_alias in ["ctrl", "control"] {
+            let m = modifiers(&[ctrl_alias.to_string()]).expect(ctrl_alias);
+            assert!(m.control, "expected control for {ctrl_alias}");
+        }
+
+        for primary_alias in ["primary", "secondary"] {
+            let m = modifiers(&[primary_alias.to_string()]).expect(primary_alias);
+            let is_mac = crate::window::host_os() == gpui::OperatingSystem::Mac;
+            assert_eq!(m.platform, is_mac);
+            assert_eq!(m.control, !is_mac);
+        }
+
+        let err = modifiers(&["shift".to_string(), "hyper".to_string()])
+            .expect_err("unknown modifier must error");
+        assert!(err.contains("hyper"), "unexpected error: {err}");
+
+        let mut bad_click = input("down");
+        bad_click.modifiers = vec!["bogus".to_string()];
+        let err = platform_inputs(&bad_click)
+            .err()
+            .expect("platform_inputs must propagate error");
+        assert!(err.contains("bogus"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn keystroke_parsing_handles_modifiers_and_rejects_empty_or_invalid() {
+        let mut req = input("key");
+        req.key = "shift-tab".to_string();
+        let actions = platform_inputs(&req).expect("valid keystroke");
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            InjectedAction::Keystroke(ks) => {
+                assert_eq!(ks.key, "tab");
+                assert!(ks.modifiers.shift);
+                assert!(!ks.modifiers.control);
+            }
+            _ => panic!("expected keystroke action"),
+        }
+
+        let mut secondary = input("key");
+        secondary.key = "secondary-a".to_string();
+        let actions = platform_inputs(&secondary).expect("secondary keystroke");
+        match &actions[0] {
+            InjectedAction::Keystroke(ks) => {
+                assert_eq!(ks.key, "a");
+                assert!(ks.modifiers.platform || ks.modifiers.control);
+            }
+            _ => panic!("expected keystroke action"),
+        }
+
+        let mut empty = input("key");
+        empty.key = "   ".to_string();
+        assert!(platform_inputs(&empty).is_err());
+
+        let mut bad = input("key");
+        bad.key = "bogus-modifier-x".to_string();
+        assert!(platform_inputs(&bad).is_err());
+    }
+
+    #[test]
+    fn typed_text_produces_character_keystrokes_with_shift_and_control_chars() {
+        let mut req = input("text");
+        req.key = "Ab \n\t".to_string();
+        let actions = platform_inputs(&req).expect("typed text");
+        let summary: Vec<_> = actions
+            .iter()
+            .map(|action| match action {
+                InjectedAction::Keystroke(ks) => {
+                    (ks.key.clone(), ks.key_char.clone(), ks.modifiers.shift)
+                }
+                _ => panic!("expected keystroke"),
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("a".to_string(), Some("A".to_string()), true),
+                ("b".to_string(), Some("b".to_string()), false),
+                ("space".to_string(), Some(" ".to_string()), false),
+                ("enter".to_string(), None, false),
+                ("tab".to_string(), None, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn mouse_and_scroll_inputs_set_buttons_click_count_and_deltas() {
+        let mut down = input("down");
+        down.x = 12.5;
+        down.y = 34.0;
+        down.button = "right".to_string();
+        down.clicks = 2;
+        down.modifiers = vec!["shift".to_string()];
+        let actions = platform_inputs(&down).expect("mouse down");
+        match &actions[0] {
+            InjectedAction::Platform(gpui::PlatformInput::MouseDown(ev)) => {
+                assert_eq!(ev.button, gpui::MouseButton::Right);
+                assert_eq!(ev.position, gpui::point(gpui::px(12.5), gpui::px(34.0)));
+                assert_eq!(ev.click_count, 2);
+                assert!(ev.modifiers.shift);
+            }
+            _ => panic!("expected mouse down"),
+        }
+
+        // Default button is left and click_count clamps to at least 1.
+        let up = input("up");
+        let actions = platform_inputs(&up).expect("mouse up");
+        match &actions[0] {
+            InjectedAction::Platform(gpui::PlatformInput::MouseUp(ev)) => {
+                assert_eq!(ev.button, gpui::MouseButton::Left);
+                assert_eq!(ev.click_count, 1);
+            }
+            _ => panic!("expected mouse up"),
+        }
+
+        let mut wheel = input("scroll");
+        wheel.x = 20.0;
+        wheel.y = 40.0;
+        wheel.delta_x = -10.0;
+        wheel.delta_y = -80.0;
+        let actions = platform_inputs(&wheel).expect("scroll");
+        match &actions[0] {
+            InjectedAction::Platform(gpui::PlatformInput::Scroll(ev)) => {
+                assert_eq!(ev.position, gpui::point(gpui::px(20.0), gpui::px(40.0)));
+                assert!(
+                    matches!(ev.delta, gpui::ScrollDelta::Pixels(delta) if delta == gpui::point(gpui::px(-10.0), gpui::px(-80.0)))
+                );
+            }
+            _ => panic!("expected scroll wheel"),
+        }
+    }
+
+    #[test]
+    fn to_window_position_offsets_pointer_and_wheel_coordinates_once() {
+        let origin = gpui::point(gpui::px(10.0), gpui::px(24.0));
+        let pos = gpui::point(gpui::px(5.0), gpui::px(8.0));
+        let expected = gpui::point(gpui::px(15.0), gpui::px(32.0));
+
+        let down = to_window_position(
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Left,
+                position: pos,
+                modifiers: gpui::Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            origin,
+        );
+        assert!(matches!(
+            down,
+            gpui::PlatformInput::MouseDown(ev) if ev.position == expected
+        ));
+
+        let up = to_window_position(
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button: gpui::MouseButton::Middle,
+                position: pos,
+                modifiers: gpui::Modifiers::default(),
+                click_count: 1,
+            }),
+            origin,
+        );
+        assert!(matches!(
+            up,
+            gpui::PlatformInput::MouseUp(ev) if ev.position == expected
+        ));
+
+        let moved = to_window_position(
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position: pos,
+                pressed_button: None,
+                modifiers: gpui::Modifiers::default(),
+            }),
+            origin,
+        );
+        assert!(matches!(
+            moved,
+            gpui::PlatformInput::MouseMove(ev) if ev.position == expected
+        ));
+
+        let wheel = to_window_position(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: pos,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-20.0))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            }),
+            origin,
+        );
+        assert!(matches!(
+            wheel,
+            gpui::PlatformInput::Scroll(ev) if ev.position == expected
+        ));
+    }
+
+    #[test]
+    fn focus_blur_reveal_and_unknown_input_kinds() {
+        assert!(platform_inputs(&input("focus")).is_err());
+        let mut focus = input("focus");
+        focus.key = "title-input".to_string();
+        assert!(matches!(
+            platform_inputs(&focus).expect("focus").as_slice(),
+            [InjectedAction::Focus(id)] if id == "title-input"
+        ));
+
+        assert!(matches!(
+            platform_inputs(&input("blur")).expect("blur").as_slice(),
+            [InjectedAction::Blur]
+        ));
+
+        assert!(platform_inputs(&input("reveal")).is_err());
+        let mut reveal = input("reveal");
+        reveal.key = "rows".to_string();
+        reveal.clicks = 42;
+        assert!(matches!(
+            platform_inputs(&reveal).expect("reveal").as_slice(),
+            [InjectedAction::Reveal { collection, position: 42 }] if collection == "rows"
+        ));
+
+        assert!(platform_inputs(&input("unknown")).is_err());
+
+        let inspector = Inspector::new();
+        inspector.request_reveal(1, "rows".to_string(), 19);
+        assert_eq!(inspector.take_reveal(1, "rows"), Some(19));
+        assert_eq!(inspector.take_reveal(1, "rows"), None);
+
+        inspector.request_reveal(2, "rows".to_string(), 7);
+        inspector.forget(2);
+        assert_eq!(inspector.take_reveal(2, "rows"), None);
+        assert!(!inspector.has_reveals());
+    }
+
+    #[test]
+    fn unconsumed_reveal_is_dropped_once_the_window_publishes_a_frame() {
+        let inspector = Inspector::new();
+        inspector.request_reveal(1, "missing".to_string(), 5);
+        inspector.request_reveal(2, "other".to_string(), 9);
+        assert!(inspector.has_reveals());
+
+        inspector.begin_frame((1, CONTENT_LAYER), (400.0, 300.0), 1);
+        inspector.publish(1, false);
+
+        // Window 1's unconsumed reveal is gone; window 2's stays until window 2 draws.
+        assert_eq!(inspector.take_reveal(1, "missing"), None);
+        assert!(inspector.has_reveals());
+
+        inspector.begin_frame((2, CONTENT_LAYER), (400.0, 300.0), 1);
+        inspector.publish(2, false);
+
+        assert_eq!(inspector.take_reveal(2, "other"), None);
+        assert!(!inspector.has_reveals());
     }
 }

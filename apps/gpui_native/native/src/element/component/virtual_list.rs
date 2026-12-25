@@ -125,6 +125,13 @@ pub(crate) fn render(
         },
     );
     component.reconcile_reveal(reveal, node.reveal_strategy.as_deref());
+    component.reveal_requested(
+        &context.runtime,
+        context.window_id,
+        &node.id,
+        offset,
+        items.len(),
+    );
     component.reset_range_without_event(node.range.as_deref());
     let scroll_handle = component.scroll_handle.clone();
     let focus_handle = component.focus_handle.clone();

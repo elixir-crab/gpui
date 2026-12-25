@@ -4,11 +4,16 @@ use crate::rendered_control::{Accessibility, KeyDownHandler, RenderedControl};
 use crate::RadioGroupNode;
 use zed_gpui as gpui;
 
+/// Prepaint callback receiving the laid-out bounds of each rendered radio option.
+pub type OptionBoundsRecorder =
+    Box<dyn Fn(Vec<gpui::Bounds<gpui::Pixels>>, &mut gpui::Window, &mut gpui::App)>;
+
 pub struct RadioContext<'a> {
     pub window_id: u64,
     pub host: ComponentHost,
     pub window: &'a mut gpui::Window,
     pub cx: &'a mut gpui::App,
+    pub on_option_bounds: Option<OptionBoundsRecorder>,
 }
 
 pub fn render(node: RadioGroupNode, context: &mut RadioContext<'_>) -> RenderedControl {
@@ -99,14 +104,17 @@ pub fn render(node: RadioGroupNode, context: &mut RadioContext<'_>) -> RenderedC
         };
         radio
     });
-    let group = if horizontal {
+    let mut group = if horizontal {
         h_flex().w_full().flex_wrap()
     } else {
         v_flex()
     }
     .gap_3()
-    .children(radios)
-    .into_any_element();
+    .children(radios);
+    if let Some(recorder) = context.on_option_bounds.take() {
+        group = group.on_children_prepainted(recorder);
+    }
+    let group = group.into_any_element();
     RenderedControl {
         element: group,
         test_id: node.id,

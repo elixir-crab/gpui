@@ -29,6 +29,7 @@ defmodule Mix.Tasks.Gpui.Test.E2e do
        apps/gpui_native/test/e2e/gpui/native/display_controls_test.exs
        apps/gpui_native/test/e2e/gpui/native/form_controls_test.exs
        apps/gpui_native/test/e2e/gpui/native/image_lab_test.exs
+       apps/gpui_native/test/e2e/gpui/native/inspector_input_test.exs
        apps/gpui_native/test/e2e/gpui/native/inspector_test.exs
        apps/gpui_native/test/e2e/gpui/native/interactivity_test.exs
        apps/gpui_native/test/e2e/gpui/native/lifecycle_test.exs
