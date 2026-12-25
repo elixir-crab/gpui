@@ -65,11 +65,22 @@ defmodule GPUI.Native.NIF do
         host == :vanilla -> ["vanilla-host"]
       end
 
+    # Window capture (`inspect`) enables gpui's test-support features, so an application
+    # asks for it, and only source builds have it: precompiled artifacts never do. This
+    # module's own Mix.env/0 doesn't tell: Mix compiles a dependency in :prod.
+    inspect? =
+      force_build? and Application.compile_env(:gpui_native, :window_capture, false) and
+        System.get_env("MIX_TARGET") != "native_test" and
+        System.get_env("ZED_HEADLESS") != "1"
+
+    features = if inspect?, do: Enum.uniq(features ++ ["inspect"]), else: features
+
     # Rustler always copies a source build to `gpui_nif`, so copy that result
     # once to a target-specific load path before this module's on-load hook runs.
     # Subsequent Mix targets can then compile and load independently without
     # replacing the library already selected by another build directory.
-    source_artifact = "gpui_nif_#{source_variant}"
+    source_artifact =
+      if inspect?, do: "gpui_nif_#{source_variant}_inspect", else: "gpui_nif_#{source_variant}"
 
     rustler_opts = [
       otp_app: :gpui_native,

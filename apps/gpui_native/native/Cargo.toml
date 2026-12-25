@@ -14,6 +14,9 @@ default = ["gpui-component-host"]
 nif_version_2_15 = ["rustler/nif_version_2_15"]
 real-gpui = ["dep:zed_gpui", "gpui_core/native-render", "dep:gpui_platform", "dep:futures", "dep:unicode-segmentation"]
 desktop = ["real-gpui", "gpui_platform/font-kit", "gpui_platform/wayland", "gpui_platform/x11"]
+# Window capture for GPUI.Inspector screenshots (`Window::render_to_image`), which gpui
+# keeps behind its test-support features. Only source builds in dev/test turn this on.
+inspect = ["real-gpui", "zed_gpui/test-support", "gpui_platform/test-support"]
 components = ["desktop", "dep:gpui-component", "dep:gpui-kit-assets", "dep:gpui_components", "gpui_components/native-render"]
 vanilla-host = ["desktop"]
 gpui-component-host = ["components"]
