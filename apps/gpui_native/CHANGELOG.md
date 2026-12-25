@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- Bind select all, copy, cut and paste in `text_input` to Ctrl on Linux and Windows. They
+  answered to Cmd only.
+
 ### Compatibility
 
 - Documented that native Windows windows require an interactive desktop session;
