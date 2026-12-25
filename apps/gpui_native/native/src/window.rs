@@ -607,6 +607,11 @@ pub(crate) enum WindowCommand {
         inputs: Vec<crate::inspect::InjectedAction>,
         reply: WindowCommandReply,
     },
+    Capture {
+        runtime_id: u64,
+        window_id: u64,
+        reply: std::sync::mpsc::SyncSender<Result<crate::inspect::CapturedFrame, String>>,
+    },
     ShutdownRuntime {
         runtime_id: u64,
         reply: Option<WindowCommandReply>,
@@ -821,6 +826,24 @@ fn handle_window_command(
         } => {
             let result = inject_gpui_input(windows, (runtime_id, window_id), inputs, cx);
             send_reply(reply, result);
+        }
+        WindowCommand::Capture {
+            runtime_id,
+            window_id,
+            reply,
+        } => {
+            let result = windows
+                .get(&(runtime_id, window_id))
+                .ok_or_else(|| "unknown_window".to_string())
+                .and_then(|window| {
+                    let handle: gpui::AnyWindowHandle = window.handle.into();
+                    handle
+                        .update(cx, |_root, native_window, _cx| {
+                            crate::inspect::capture_frame(native_window)
+                        })
+                        .map_err(|error| error.to_string())?
+                });
+            let _ = reply.send(result);
         }
         WindowCommand::ShutdownRuntime { runtime_id, reply } => {
             let keys = windows

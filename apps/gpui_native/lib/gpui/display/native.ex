@@ -101,6 +101,23 @@ defmodule GPUI.Display.Native do
       when is_integer(window_id) and window_id > 0 and is_map(input),
       do: GenServer.call(display, {:inject_input, window_id, input})
 
+  @doc """
+  A window's pixels as PNG, rendered offscreen by GPUI from the window's last frame
+  (`c:GPUI.Display.capture_window/3`). `rect: {x, y, width, height}` (window points) crops
+  the capture.
+  """
+  @impl GPUI.Display
+  def capture_window(display, window_id, opts \\ [])
+      when is_integer(window_id) and window_id > 0 and is_list(opts) do
+    rect =
+      case Keyword.get(opts, :rect) do
+        nil -> []
+        {x, y, w, h} -> Enum.map([x, y, w, h], &(&1 / 1))
+      end
+
+    GenServer.call(display, {:capture_window, window_id, rect}, 30_000)
+  end
+
   @impl GenServer
   def init(opts) do
     identity = Keyword.get(opts, :application_identity)
@@ -232,6 +249,18 @@ defmodule GPUI.Display.Native do
         {:ok, _result} -> :ok
         {:error, "unknown_window"} -> {:error, :window_not_found}
         {:error, reason} -> {:error, reason}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:capture_window, window_id, rect}, _from, state) do
+    reply =
+      case GPUI.Native.Backend.capture_window(state.runtime, window_id, rect) do
+        {:error, "unknown_window"} -> {:error, :window_not_found}
+        {:error, "capture_unsupported" <> _} -> {:error, :capture_not_built}
+        {:error, "capture_unavailable: " <> reason} -> {:error, {:capture_unavailable, reason}}
+        other -> other
       end
 
     {:reply, reply, state}

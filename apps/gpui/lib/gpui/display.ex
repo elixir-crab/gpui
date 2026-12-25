@@ -61,11 +61,22 @@ defmodule GPUI.Display do
   """
   @callback inject_input(GenServer.server(), pos_integer(), map()) :: :ok | {:error, term()}
 
+  @doc """
+  A window's pixels as PNG, for `GPUI.Inspector`: `%{png: binary, width:, height:, scale:}`
+  (`width`/`height` in pixels). The display renders the window's last frame itself, so the
+  window may be covered or off screen. `opts[:rect]` (`{x, y, width, height}` in window
+  points) crops to that part of the window.
+  """
+  @callback capture_window(GenServer.server(), pos_integer(), keyword()) ::
+              {:ok, %{png: binary(), width: pos_integer(), height: pos_integer(), scale: float()}}
+              | {:error, term()}
+
   @optional_callbacks await_frame: 3,
                       frame_token: 2,
                       await_frame_after: 4,
                       presentation_capabilities: 1,
                       inspect_layout: 2,
                       draw_window: 2,
-                      inject_input: 3
+                      inject_input: 3,
+                      capture_window: 3
 end

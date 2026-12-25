@@ -200,6 +200,16 @@ fn inject_input<'a>(
 ) -> NifResult<Term<'a>> {
     inject_input_impl(env, runtime, window_id, names, numbers, modifiers)
 }
+#[rustler::nif(schedule = "DirtyIo")]
+#[allow(unused_variables)]
+fn capture_window<'a>(
+    env: Env<'a>,
+    runtime: ResourceArc<RuntimeResource>,
+    window_id: u64,
+    rect: Vec<f64>,
+) -> NifResult<Term<'a>> {
+    capture_window_impl(env, runtime, window_id, rect)
+}
 fn decode_update<'a>(request: UpdateRequest<'a>) -> NifResult<(u64, ElementNode)> {
     match decode_element_node(request.tree) {
         Ok(tree) => Ok((request.window_id, tree)),

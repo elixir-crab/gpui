@@ -26,6 +26,10 @@
 - Add native input injection (`inject_input` NIF and `GPUI.Display.Native.inject_input/3`)
   dispatching pointer, wheel, keyboard, focus, blur, and lazy-collection reveal actions
   through GPUI's window event pipeline.
+- Add offscreen window capture (`capture_window` NIF, `GPUI.Display.Native.capture_window/3`,
+  and the `inspect` Cargo feature enabled for dev/test desktop source builds) using
+  `Window::render_to_image` on macOS and Windows, returning a clear error on Linux in
+  `gpui-pre` 0.3.16 and in builds compiled without `inspect`.
 
 ### Compatibility
 

@@ -22,6 +22,9 @@
   `check/3`, `uncheck/3`, `select_option/4`), actionability waiting and `effect`
   summaries, masked-input redaction, and optional `c:GPUI.Display.inject_input/3` and
   `GPUI.Runtime.inject_input/3` callbacks.
+- Add `GPUI.Inspector.screenshot/3`, `GPUI.Inspector.Screenshot` (`compare/3`,
+  `baseline_path/3`, `platform/0`, `expect/4` with `screenshot:`), and optional
+  `c:GPUI.Display.capture_window/3` and `GPUI.Runtime.capture_window/3` callbacks.
 
 ## 0.2.0-rc.1 - 2026-09-02
 

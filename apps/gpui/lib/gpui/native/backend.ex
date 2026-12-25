@@ -104,6 +104,10 @@ defmodule GPUI.Native.Backend do
   def inject_input(runtime, window_id, names, numbers, modifiers),
     do: call(:inject_input, [runtime, window_id, names, numbers, modifiers])
 
+  @doc "Captures a native window's last rendered frame as PNG bytes."
+  def capture_window(runtime, window_id, rect),
+    do: call(:capture_window, [runtime, window_id, rect])
+
   @doc "Installs a renderer resource in a native runtime."
   def put_resource(runtime, resource_id, resource),
     do: call(:put_resource, [runtime, resource_id, resource])

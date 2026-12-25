@@ -50,7 +50,7 @@ use event::{TransferEventValue, TransferPayload};
 #[cfg(feature = "real-gpui")]
 use input::{bind_input_keys, NativeTextInput};
 #[cfg(feature = "real-gpui")]
-use inspect::{inject_input_impl, inspect_layout_impl};
+use inspect::{capture_window_impl, inject_input_impl, inspect_layout_impl};
 #[cfg(feature = "real-gpui")]
 use resource::{decode_raster_resource, decode_resource_ref, ImageData};
 use runtime::{RuntimeResource, SharedRuntime};

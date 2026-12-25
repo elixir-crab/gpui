@@ -487,7 +487,7 @@ pub(crate) fn execute_window_command(
 }
 
 #[cfg(feature = "real-gpui")]
-fn execute_window_command_with_timeout<T>(
+pub(crate) fn execute_window_command_with_timeout<T>(
     runtime: &ResourceArc<RuntimeResource>,
     command: WindowCommand,
     receiver: std::sync::mpsc::Receiver<Result<T, String>>,

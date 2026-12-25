@@ -54,7 +54,7 @@ defmodule GPUI.Inspector do
   clear error for layout reads and input injection.
   """
 
-  alias GPUI.Inspector.{Drawn, Locator, Model}
+  alias GPUI.Inspector.{Drawn, Locator, Model, Screenshot}
   alias GPUI.Runtime
 
   @timeout 5_000
@@ -76,7 +76,9 @@ defmodule GPUI.Inspector do
     :editable
   ]
   @assertions ~w(text value visible hidden enabled disabled checked focused selected expanded
-                 count assigns)a
+                 count assigns screenshot)a
+  @assertion_extras ~w(equals exact max_diff_pixels max_diff_pixel_ratio threshold mask dir
+                       update results_dir)a
   @non_text_keys ~w(tab enter return escape esc up down left right home end pageup pagedown
                     backspace delete)
   @modifiers ~w(shift alt option ctrl control cmd command super win platform primary secondary fn)
@@ -1475,11 +1477,23 @@ defmodule GPUI.Inspector do
     * `assigns: path, equals: value` - the root assigns at `path` (a key or list of keys)
       equal `value` (`target` is ignored; pass `nil`), with sets matching lists of the
       same elements in any order, tuples matching lists, atoms matching strings, and
-      `DateTime` / `NaiveDateTime` / `Date` / `Time` matching their ISO 8601 strings.
+      `DateTime` / `NaiveDateTime` / `Date` / `Time` matching their ISO 8601 strings;
+    * `screenshot: name` - the window, or `target` when given, matches the baseline image
+      `name`, with `:threshold`, `:max_diff_pixels`, `:max_diff_pixel_ratio`, `:mask`,
+      `:dir`, and `:update` (see `GPUI.Inspector.Screenshot`).
   """
   @spec expect(GenServer.server(), target() | nil, keyword() | map(), keyword()) :: map()
   def expect(runtime, target, assertion, opts \\ []) do
     assertion = Map.new(assertion, fn {key, value} -> {to_atom_key(key), value} end)
+
+    if Map.has_key?(assertion, :screenshot) do
+      Screenshot.expect(runtime, target, assertion, opts)
+    else
+      expect_state(runtime, target, assertion, opts)
+    end
+  end
+
+  defp expect_state(runtime, target, assertion, opts) do
     window_id = window_id(runtime, opts)
     exact = assertion[:exact] == true or opts[:exact] == true
     {kind, expected, observe, holds?} = expectation(runtime, window_id, target, assertion, exact)
@@ -1535,7 +1549,7 @@ defmodule GPUI.Inspector do
   defp to_atom_key(key) when is_atom(key), do: key
 
   defp to_atom_key(key) when is_binary(key) do
-    Enum.find(@assertions ++ [:equals, :exact], &(Atom.to_string(&1) == key)) ||
+    Enum.find(@assertions ++ @assertion_extras, &(Atom.to_string(&1) == key)) ||
       raise ArgumentError,
             "unknown assertion #{inspect(key)}; use one of #{Enum.join(@assertions, ", ")}"
   end
@@ -1762,6 +1776,110 @@ defmodule GPUI.Inspector do
     do: event |> Map.replace(:value, "[masked]") |> Map.replace(:error, "[masked]")
 
   defp redact_event(event, false), do: event
+
+  ## Screenshots
+
+  @doc """
+  Captures a PNG screenshot of the window, or with `target:` (scrolled into view first)
+  of just that element. Waits for the frame that drew the window's latest change before
+  capturing. GPUI renders the last frame offscreen, so no screen-recording permission is
+  needed and covered windows capture cleanly (macOS and Windows; Linux returns a clear
+  error in `gpui-pre` 0.3.16).
+
+  With a `path`, writes the PNG there and returns `%{path:, width:, height:, scale:}`;
+  with `nil`, returns `%{png: bytes, mime: "image/png", width:, height:, scale:}`.
+  Sizes are in device pixels (window points × `scale`).
+  """
+  @spec screenshot(GenServer.server(), Path.t() | nil, keyword()) :: map()
+  def screenshot(runtime, path, opts \\ []) do
+    %{png: png, width: width, height: height, scale: scale} = capture(runtime, opts)
+    deliver_png(png, path, width, height, scale)
+  end
+
+  @doc false
+  # A capture for `screenshot/3` and `GPUI.Inspector.Screenshot`: waits for the window's
+  # latest frame, captures the PNG (`width`, `height`, `scale`), `window_id`, and `masks`
+  # (pixel rects `{x0, y0, x1, y1}` inside the capture for every element matching `:mask`).
+  @spec capture(GenServer.server(), keyword()) :: map()
+  def capture(runtime, opts) do
+    window_id = window_id(runtime, opts)
+    {rect, model} = capture_rect(runtime, window_id, Keyword.get(opts, :target), opts)
+
+    case Runtime.capture_window(runtime, window_id, if(rect, do: [rect: rect], else: [])) do
+      {:ok, %{png: _png} = shot} ->
+        scale = Map.get(shot, :scale, 1.0)
+        masks = Keyword.get(opts, :mask, [])
+        model = if masks != [], do: model || model(runtime, window_id)
+        origin = if rect, do: {elem(rect, 0), elem(rect, 1)}, else: {0, 0}
+
+        Map.merge(shot, %{
+          scale: scale,
+          window_id: window_id,
+          masks: mask_rects(model, masks, origin, scale)
+        })
+
+      {:error, reason} ->
+        capture_failed!(reason)
+    end
+  end
+
+  defp capture_rect(runtime, window_id, nil, opts) do
+    timeout = Keyword.get(opts, :timeout, @timeout)
+    %{layout: layout, tree: tree} = drawn!(runtime, window_id, Drawn.budget(timeout))
+    {nil, if(layout, do: Model.build(layout, tree))}
+  end
+
+  defp capture_rect(runtime, window_id, target, opts) do
+    case locate!(runtime, window_id, target, [:visible], opts) do
+      {nil, _point, _model} -> raise ArgumentError, "a screenshot target is an element"
+      {element, _point, model} -> {rect(element), model}
+    end
+  end
+
+  defp capture_failed!(reason) do
+    case reason do
+      :unsupported ->
+        raise ArgumentError, "this display can't take screenshots"
+
+      :capture_not_built ->
+        raise ArgumentError,
+              "this build of gpui_native can't take screenshots: set " <>
+                "`config :gpui_native, window_capture: true` and build it from source " <>
+                "(GPUI_BUILD_FROM_SOURCE=1)"
+
+      {:capture_unavailable, detail} ->
+        raise ArgumentError, "screenshots are unavailable here: #{detail}"
+
+      other ->
+        raise ArgumentError, "screenshot failed: #{inspect(other)}"
+    end
+  end
+
+  # Pixels as the capture renders them: from the floor of the left/top edge to the
+  # ceiling of the right/bottom one, relative to the capture's own top-left pixel, which
+  # is the target's corner clamped into the window as the display crops it.
+  defp mask_rects(nil, _masks, _origin, _scale), do: []
+
+  defp mask_rects(model, masks, {ox, oy}, scale) do
+    left = max(floor(ox * scale), 0)
+    top = max(floor(oy * scale), 0)
+
+    for mask <- masks, element <- Locator.all(model, mask) do
+      {floor(element.x * scale) - left, floor(element.y * scale) - top,
+       ceil((element.x + element.width) * scale) - left,
+       ceil((element.y + element.height) * scale) - top}
+    end
+  end
+
+  defp deliver_png(png, nil, width, height, scale),
+    do: %{png: png, mime: "image/png", width: width, height: height, scale: scale}
+
+  defp deliver_png(png, path, width, height, scale) do
+    path = Path.expand(path)
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, png)
+    %{path: path, width: width, height: height, scale: scale}
+  end
 
   # Whether `keystroke` produces text rather than being a navigation, submit, F key or
   # non-Alt Ctrl/Cmd shortcut.

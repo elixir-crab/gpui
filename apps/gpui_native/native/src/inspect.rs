@@ -1064,6 +1064,129 @@ pub(crate) fn inject_input_impl<'a>(
     )
 }
 
+/// A window's content in its last frame, rendered offscreen (whether or not the window is
+/// visible or covered), in device pixels, with the window's scale factor.
+pub(crate) struct CapturedFrame {
+    pub(crate) image: image::RgbaImage,
+    pub(crate) scale: f32,
+}
+
+/// Renders `window`'s last frame offscreen and crops to its content bounds. Runs on the
+/// GPUI thread.
+#[cfg(all(feature = "inspect", not(target_os = "linux")))]
+pub(crate) fn capture_frame(window: &gpui::Window) -> Result<CapturedFrame, String> {
+    let image = window
+        .render_to_image()
+        .map_err(|error| format!("capture_failed: {error:#}"))?;
+    let scale = window.scale_factor();
+    let content = crate::window::content_bounds(window);
+    let [x, y, width, height] = crop_region(
+        [
+            f32::from(content.origin.x) as f64,
+            f32::from(content.origin.y) as f64,
+            f32::from(content.size.width) as f64,
+            f32::from(content.size.height) as f64,
+        ],
+        scale as f64,
+        image.dimensions(),
+    )?;
+    let image = if (x, y, width, height) == (0, 0, image.width(), image.height()) {
+        image
+    } else {
+        image::imageops::crop_imm(&image, x, y, width, height).to_image()
+    };
+    Ok(CapturedFrame { image, scale })
+}
+
+#[cfg(all(feature = "inspect", target_os = "linux"))]
+pub(crate) fn capture_frame(_window: &gpui::Window) -> Result<CapturedFrame, String> {
+    Err(
+        "capture_unavailable: window capture is not supported on Linux in gpui-pre 0.3.16 \
+         (Window::render_to_image is unimplemented on Linux)"
+            .to_string(),
+    )
+}
+
+#[cfg(not(feature = "inspect"))]
+pub(crate) fn capture_frame(_window: &gpui::Window) -> Result<CapturedFrame, String> {
+    Err("capture_unsupported: built without the inspect feature".to_string())
+}
+
+/// The device-pixel region `[x, y, width, height]` (window points, scaled by `scale`)
+/// covers in an image of `size` pixels: outward to whole pixels and clipped to the image.
+fn crop_region(rect: [f64; 4], scale: f64, size: (u32, u32)) -> Result<[u32; 4], String> {
+    let [x, y, width, height] = rect;
+    let clamp = |value: f64, max: u32| value.clamp(0.0, max as f64) as u32;
+    let left = clamp((x * scale).floor(), size.0);
+    let top = clamp((y * scale).floor(), size.1);
+    let right = clamp(((x + width) * scale).ceil(), size.0);
+    let bottom = clamp(((y + height) * scale).ceil(), size.1);
+    if right <= left || bottom <= top {
+        return Err("empty_capture: the rect is outside the window".to_string());
+    }
+    Ok([left, top, right - left, bottom - top])
+}
+
+#[derive(NifMap)]
+struct CapturedWindow<'a> {
+    png: rustler::Binary<'a>,
+    width: u32,
+    height: u32,
+    scale: f64,
+}
+
+/// A window's pixels as PNG, rendered by gpui itself (no screen capture): the whole
+/// window for an empty `rect`, else `[x, y, width, height]` of it in window points.
+pub(crate) fn capture_window_impl<'a>(
+    env: Env<'a>,
+    runtime: ResourceArc<RuntimeResource>,
+    window_id: u64,
+    rect: Vec<f64>,
+) -> NifResult<Term<'a>> {
+    let rect = match rect.len() {
+        0 => None,
+        _ => Some(<[f64; 4]>::try_from(rect).map_err(|_| rustler::Error::BadArg)?),
+    };
+    let (reply, receiver) = std::sync::mpsc::sync_channel(1);
+    let command = WindowCommand::Capture {
+        runtime_id: runtime.id,
+        window_id,
+        reply,
+    };
+    let frame = match execute_window_command_with_timeout(
+        &runtime,
+        command,
+        receiver,
+        std::time::Duration::from_secs(10),
+    ) {
+        Ok(frame) => frame,
+        Err(reason) => return Ok((atoms::error(), reason).encode(env)),
+    };
+    let size = frame.image.dimensions();
+    let image = match rect.map(|rect| crop_region(rect, frame.scale as f64, size)) {
+        None => frame.image,
+        Some(Ok([x, y, width, height])) => {
+            image::imageops::crop_imm(&frame.image, x, y, width, height).to_image()
+        }
+        Some(Err(reason)) => return Ok((atoms::error(), reason).encode(env)),
+    };
+
+    let mut png = Vec::new();
+    if let Err(error) = image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+    {
+        return Ok((atoms::error(), format!("png_encode_failed: {error}")).encode(env));
+    }
+    let mut binary = rustler::OwnedBinary::new(png.len()).ok_or(rustler::Error::BadArg)?;
+    binary.as_mut_slice().copy_from_slice(&png);
+    let captured = CapturedWindow {
+        png: binary.release(env),
+        width: image.width(),
+        height: image.height(),
+        scale: frame.scale as f64,
+    };
+    Ok((atoms::ok(), captured).encode(env))
+}
+
 #[cfg(all(test, feature = "real-gpui"))]
 mod tests {
     use super::*;
@@ -1596,5 +1719,22 @@ mod tests {
 
         assert_eq!(inspector.take_reveal(2, "other"), None);
         assert!(!inspector.has_reveals());
+    }
+
+    #[test]
+    fn crop_region_rounds_outward_clips_to_image_and_rejects_empty() {
+        // 2x window: fractional edges round outward to cover whole device pixels.
+        assert_eq!(
+            crop_region([10.0, 5.5, 20.25, 10.0], 2.0, (400, 300)),
+            Ok([20, 11, 41, 20])
+        );
+        // Clipped to the image bounds.
+        assert_eq!(
+            crop_region([-5.0, 140.0, 400.0, 50.0], 2.0, (400, 300)),
+            Ok([0, 280, 400, 20])
+        );
+        // Outside the image or zero-sized is an error.
+        assert!(crop_region([500.0, 0.0, 10.0, 10.0], 1.0, (400, 300)).is_err());
+        assert!(crop_region([10.0, 10.0, 0.0, 10.0], 1.0, (400, 300)).is_err());
     }
 }

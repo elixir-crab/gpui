@@ -25,6 +25,10 @@
   `check/3`, `uncheck/3`, `select_option/4`), actionability waiting and `effect`
   reporting, masked-input redaction, and native input dispatch via
   `c:GPUI.Display.inject_input/3`.
+- Add window and element screenshots (`GPUI.Inspector.screenshot/3`) and baseline visual
+  assertions (`GPUI.Inspector.expect/4` with `screenshot:`, `GPUI.Inspector.Screenshot`)
+  backed by offscreen `capture_window` rendering on macOS and Windows (returning a clear
+  error on Linux in `gpui-pre` 0.3.16 and in builds without the `inspect` feature).
 
 ## 0.2.0 - 2026-09-08
 

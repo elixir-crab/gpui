@@ -207,6 +207,67 @@ Events returned in the action result go through the same redaction as `events/2`
 also masks `:error` when a handler fails), and neither `effect` nor timeout errors echo
 the secret.
 
+## Screenshots and visual assertions
+
+`screenshot/3` captures the window (or with `target:`, one element scrolled into view
+first) after waiting for the frame that drew the window's latest change. GPUI renders
+the window's last frame offscreen, so no screen-recording permission prompt is needed
+and covered windows capture cleanly:
+
+```elixir
+# Return PNG bytes alongside device-pixel dimensions and scale
+%{png: bytes, mime: "image/png", width: w, height: h, scale: scale} =
+  GPUI.Inspector.screenshot(runtime, nil)
+
+# Write one element's cropped PNG to disk
+%{path: path, width: w, height: h, scale: scale} =
+  GPUI.Inspector.screenshot(runtime, "tmp/card.png", target: "summary-card")
+```
+
+Masked `GPUI.UI.input/1` fields draw bullets natively, so secret text never appears in a
+screenshot or its error output.
+
+### Baseline comparisons
+
+`expect/4` with `screenshot: name` captures until two consecutive frames match, then
+compares the capture against a platform- and scale-specific baseline
+(`<dir>/<name>-<platform>.png`, or `<dir>/<name>-<platform>@<scale>x.png` when `scale != 1`,
+in `:dir`, `GPUI_SCREENSHOTS_DIR`, or `test/screenshots`):
+
+```elixir
+GPUI.Inspector.expect(runtime, nil, screenshot: "settings")
+
+GPUI.Inspector.expect(runtime, "card",
+  screenshot: "card",
+  threshold: 0.2,
+  max_diff_pixels: 12,
+  mask: ["timestamp"]
+)
+```
+
+- **Missing baseline**: writes the captured image to the baseline path and fails so you
+  can inspect it before the next run.
+- **Mismatch**: leaves the baseline untouched, writes `<name>-expected.png`,
+  `<name>-actual.png`, and `<name>-diff.png` to `_build/gpui_screenshots/`, and fails
+  with the differing pixel count, ratio, and file paths.
+- **Updating baselines**: pass `update: true` or set `GPUI_UPDATE_SCREENSHOTS=1`.
+
+### Turning on window capture
+
+Capture needs GPUI features meant for testing, so the precompiled library doesn't have it.
+Ask for it in `config/config.exs`, outside production, and build the library from source:
+
+```elixir
+config :gpui_native, window_capture: config_env() != :prod
+```
+
+```sh
+GPUI_BUILD_FROM_SOURCE=1 mix deps.compile gpui_native --force
+```
+
+It works on macOS and Windows. GPUI 0.3.16 can't capture a window on Linux. Where capture
+isn't available, `screenshot/3` raises an error that says why.
+
 ## Frame synchronization and display support
 
 Reads wait for the frame that drew the window's latest tree, so a read right after
