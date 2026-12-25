@@ -13,6 +13,8 @@
 - Raster images draw with their red and blue channels in the right order.
 - An installed raster resource keeps one GPU texture across frames, and replacing
   or dropping the resource frees it.
+- Bind select all, copy, cut and paste in `text_input` to Ctrl on Linux and Windows. They
+  answered to Cmd only.
 
 ### Compatibility
 

@@ -28,6 +28,17 @@ actions!(
     ]
 );
 
+/// A shortcut with the platform's primary modifier: Cmd on macOS, Ctrl elsewhere.
+macro_rules! primary {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $key)
+        } else {
+            concat!("ctrl-", $key)
+        }
+    };
+}
+
 pub(crate) fn bind_input_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, None),
@@ -36,10 +47,10 @@ pub(crate) fn bind_input_keys(cx: &mut App) {
         KeyBinding::new("right", Right, None),
         KeyBinding::new("shift-left", SelectLeft, None),
         KeyBinding::new("shift-right", SelectRight, None),
-        KeyBinding::new("cmd-a", SelectAll, None),
-        KeyBinding::new("cmd-v", Paste, None),
-        KeyBinding::new("cmd-c", Copy, None),
-        KeyBinding::new("cmd-x", Cut, None),
+        KeyBinding::new(primary!("a"), SelectAll, None),
+        KeyBinding::new(primary!("v"), Paste, None),
+        KeyBinding::new(primary!("c"), Copy, None),
+        KeyBinding::new(primary!("x"), Cut, None),
         KeyBinding::new("home", Home, None),
         KeyBinding::new("end", End, None),
     ]);
