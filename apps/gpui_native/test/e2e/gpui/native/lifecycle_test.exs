@@ -40,7 +40,9 @@ defmodule GPUI.Native.LifecycleE2ETest do
                snapshot([window(1, "Runtime B", expanded_style_tree())])
              )
 
+    old_window_a = Desktop.window!(desktop, "Runtime A")
     assert :ok = GPUI.Display.Native.sync(display_a, snapshot([]))
+    Desktop.await_window_closed!(desktop, old_window_a)
     assert :ok = GPUI.Display.Native.sync(display_a, snapshot([window_a]))
 
     resource_window = window(1, "Runtime A", resource_tree("pixel"))
@@ -144,6 +146,7 @@ defmodule GPUI.Native.LifecycleE2ETest do
 
           assert {:ok, events} = GPUI.Display.Native.drain_events(display)
           assert %{type: :window_closed, window_id: 1} in events
+          Desktop.await_window_closed!(desktop, current_window_id)
 
           assert :ok =
                    GPUI.Display.Native.sync(
