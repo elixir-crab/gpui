@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### Fixed
+
+- Install source-built NIF variants via a uniquely named sibling staging file
+  and rename so rebuilding does not overwrite an already-mapped library in place
+  on Unix.
+- Install source-built NIF variants into Mix's copied `_build` `priv/native`
+  directory when `priv` is a physical copy rather than a symlink (such as on
+  Windows without Developer Mode).
+- Raster images draw with their red and blue channels in the right order.
+- An installed raster resource keeps one GPU texture across frames, and replacing
+  or dropping the resource frees it.
+- Bind select all, copy, cut and paste in `text_input` to Ctrl on Linux and Windows. They
+  answered to Cmd only.
+
+### Added
+
+- Add on-demand native layout recording (`inspect_layout` NIF and
+  `GPUI.Display.Native.inspect_layout/2`) with per-tree generation pairing, text run
+  truncation detection, dialog layer recording, and pre-order tree-position numbering
+  across nested components and lazy collections. A window that other windows cover is
+  drawn when it is read (`GPUI.Display.Native.draw_window/2`).
+- Add native input injection (`inject_input` NIF and `GPUI.Display.Native.inject_input/3`)
+  dispatching pointer, wheel, keyboard, focus, blur, and lazy-collection reveal actions
+  through GPUI's window event pipeline.
+- Add offscreen window capture (`capture_window` NIF, `GPUI.Display.Native.capture_window/3`,
+  and the `inspect` Cargo feature enabled for dev/test desktop source builds) using
+  `Window::render_to_image` on macOS and Windows, returning a clear error on Linux in
+  `gpui-pre` 0.3.16 and in builds compiled without `inspect`.
+
 ### Compatibility
 
 - Documented that native Windows windows require an interactive desktop session;

@@ -86,7 +86,7 @@ fn capture_window(window: u32, path: &str) -> Result<(), Box<dyn Error>> {
     let padding = vec![0; row_size - width * 3];
     for row in (0..height).rev() {
         let start = row * width * 4;
-        for pixel in image.data[start..start + width * 4].chunks_exact(4) {
+        for pixel in image.data[start..start + width * 4].as_chunks::<4>().0 {
             file.write_all(&pixel[..3])?;
         }
         file.write_all(&padding)?;

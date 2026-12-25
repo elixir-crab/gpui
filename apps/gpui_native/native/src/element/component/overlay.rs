@@ -36,6 +36,22 @@ pub(crate) fn render(
     use gpui_component::popover::Popover;
     use std::sync::{Arc, Mutex};
 
+    let inspecting = context.runtime.inspector.enabled();
+    let tree_index = context.current_tree_index();
+    let trigger_at = if inspecting {
+        slot_position(tree_index, &node.children, |child| {
+            matches!(child, crate::ElementNode::PopoverTriggerComponent(_))
+        })
+    } else {
+        0
+    };
+    let content_at = if inspecting {
+        slot_position(tree_index, &node.children, |child| {
+            matches!(child, crate::ElementNode::PopoverContentComponent(_))
+        })
+    } else {
+        0
+    };
     let (trigger, content) = match popover_slots(node.children) {
         Some(slots) => slots,
         None => return invalid_slots(),
@@ -146,8 +162,16 @@ pub(crate) fn render(
             );
             cx.stop_propagation();
         })
-        .child(render_trigger(trigger, context));
+        .child({
+            if inspecting {
+                context.enter_tree(trigger_at);
+            }
+            render_trigger(trigger, context)
+        });
 
+    if inspecting {
+        context.enter_tree(content_at);
+    }
     let content_element = gpui::div()
         .track_focus(&content_focus)
         .child(render_content(content, context));
@@ -209,6 +233,7 @@ fn request_open(
             window_id,
             event,
             value: Some(EventValue::Boolean(open)),
+            masked: false,
         },
     );
     if result.is_err() && native_applied {
@@ -269,6 +294,21 @@ impl gpui::IntoElement for OverlayTrigger {
     }
 }
 
+/// The tree position of the first of `children`, the children of the component at
+/// `element_id`, that `is` the slot: an overlay renders its slots' children itself.
+#[cfg(feature = "components")]
+pub(super) fn slot_position(
+    element_id: usize,
+    children: &[crate::ElementNode],
+    is: impl Fn(&crate::ElementNode) -> bool,
+) -> usize {
+    crate::element::child_positions(element_id, children)
+        .into_iter()
+        .zip(children)
+        .find_map(|(position, child)| is(child).then_some(position))
+        .unwrap_or(element_id)
+}
+
 fn popover_slots(
     children: Vec<crate::ElementNode>,
 ) -> Option<(PopoverTriggerComponentNode, PopoverContentComponentNode)> {
@@ -327,13 +367,10 @@ fn render_slot(
     children: Vec<crate::ElementNode>,
     context: &mut ElementRenderContext<'_, '_>,
 ) -> gpui::AnyElement {
-    use gpui::{IntoElement, ParentElement};
+    use gpui::IntoElement;
 
-    let mut element = crate::apply_generated_render_styles(gpui::div(), style);
-    for child in children {
-        element = element.child(child.render(context));
-    }
-    element.into_any_element()
+    let element = crate::apply_generated_render_styles(gpui::div(), style);
+    crate::element::render_inspected_children(element, 0, children, context).into_any_element()
 }
 
 fn invalid_slots() -> gpui::AnyElement {

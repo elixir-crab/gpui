@@ -87,6 +87,7 @@ defmodule GPUI.Native.MultiWindowTopologyE2ETest do
       })
 
     assert {:error, :window_not_found} = GPUI.Runtime.frame_token(runtime, 2)
+    Desktop.await_window_closed!(desktop, details_native)
 
     {:ok, _event, %{windows: [_, %{id: 3, key: "details"}]}} =
       GPUI.Runtime.dispatch_event(runtime, %{

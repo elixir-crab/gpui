@@ -21,13 +21,38 @@ use gpui_components::slider::ComponentSlider;
 use std::{
     collections::{HashMap, HashSet},
     hash::Hash,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone)]
 pub(crate) struct NativeSelectOption {
     pub(crate) label: gpui::SharedString,
     pub(crate) value: gpui::SharedString,
+    /// Its row in an open select's list and where it records itself there for the
+    /// inspector; none in a combobox.
+    pub(crate) recorder: Option<(usize, Arc<OptionRecorder>)>,
+}
+
+/// Options are the same when they read and act the same: where one records itself is the
+/// select's, not the option's.
+impl PartialEq for NativeSelectOption {
+    fn eq(&self, other: &Self) -> bool {
+        self.label == other.label && self.value == other.value
+    }
+}
+
+impl Eq for NativeSelectOption {}
+
+impl std::fmt::Debug for NativeSelectOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeSelectOption")
+            .field("label", &self.label)
+            .field("value", &self.value)
+            .finish()
+    }
 }
 
 impl SearchableListItem for NativeSelectOption {
@@ -39,6 +64,65 @@ impl SearchableListItem for NativeSelectOption {
 
     fn value(&self) -> &Self::Value {
         &self.value
+    }
+
+    fn render(&self, _window: &mut gpui::Window, _cx: &mut gpui::App) -> impl gpui::IntoElement {
+        use gpui::{IntoElement, ParentElement, Styled};
+
+        match &self.recorder {
+            Some((row, recorder)) if recorder.runtime.inspector.enabled() => gpui::div()
+                .relative()
+                .child(self.label.clone())
+                .child(recorder.observer(*row, self))
+                .into_any_element(),
+            _ => self.label.clone().into_any_element(),
+        }
+    }
+}
+
+/// Records an open select's options in the inspector's layout, as parts of the select
+/// (`InspectElement::owner`): the list draws them outside the window's rendered tree.
+pub(crate) struct OptionRecorder {
+    runtime: SharedRuntime,
+    window_id: u64,
+    /// The select's tree position and layer, as of its last render.
+    owner: AtomicU32,
+    layer: AtomicU64,
+}
+
+impl OptionRecorder {
+    pub(crate) fn new(runtime: SharedRuntime, window_id: u64) -> Self {
+        Self {
+            runtime,
+            window_id,
+            owner: AtomicU32::new(0),
+            layer: AtomicU64::new(crate::inspect::CONTENT_LAYER),
+        }
+    }
+
+    /// Where the select is in this render.
+    pub(crate) fn place(&self, owner: usize) {
+        self.owner.store(owner as u32, Ordering::Relaxed);
+        self.layer
+            .store(crate::inspect::current_layer(), Ordering::Relaxed);
+    }
+
+    fn observer(&self, row: usize, option: &NativeSelectOption) -> gpui::AnyElement {
+        let meta = crate::inspect::InspectMeta {
+            index: row as u32,
+            owner: Some(self.owner.load(Ordering::Relaxed)),
+            tag: "ui_select_option".to_string(),
+            features: vec!["click".to_string()],
+            role: Some("option".to_string()),
+            label: Some(option.label.to_string()),
+            value: Some(option.value.to_string()),
+            ..Default::default()
+        };
+        crate::inspect::layer_observer(
+            meta,
+            self.runtime.clone(),
+            (self.window_id, self.layer.load(Ordering::Relaxed)),
+        )
     }
 }
 
@@ -128,6 +212,7 @@ impl SearchableListDelegate for NativeComboboxDelegate {
                     window_id: self.window_id,
                     event,
                     value: Some(EventValue::String(query.to_string())),
+                    masked: false,
                 },
             );
         }
@@ -159,6 +244,8 @@ pub(crate) struct ComponentInput {
     pub(crate) focus_request: u64,
     pub(crate) placeholder: String,
     pub(crate) masked: bool,
+    pub(crate) masked_flag: Arc<AtomicBool>,
+    pub(crate) _recorded_value: crate::element::component::form::RecordedValue,
     pub(crate) loading: bool,
     pub(crate) _subscription: gpui::Subscription,
 }
@@ -167,6 +254,7 @@ pub(crate) struct ComponentSelect {
     pub(crate) state: gpui::Entity<SelectState<Vec<NativeSelectOption>>>,
     pub(crate) binding: SharedBinding<Option<String>>,
     pub(crate) options: Vec<NativeSelectOption>,
+    pub(crate) recorder: Arc<OptionRecorder>,
     pub(crate) _subscription: gpui::Subscription,
 }
 
@@ -188,6 +276,9 @@ pub(crate) struct DialogConfig {
     pub(crate) keyboard: bool,
     pub(crate) close_button: bool,
     pub(crate) style: crate::StyleAttrs,
+    /// The dialog's `id` and absolute tree position as of its last render.
+    pub(crate) id: String,
+    pub(crate) tree_index: usize,
 }
 
 pub(crate) struct ComponentOverlayState {

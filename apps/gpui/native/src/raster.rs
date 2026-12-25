@@ -70,7 +70,7 @@ impl Raster {
 
         self.data.truncate(packed_len);
         if self.format == "bgra8" {
-            for pixel in self.data.chunks_exact_mut(4) {
+            for pixel in self.data.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
             }
         }
