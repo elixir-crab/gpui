@@ -145,6 +145,20 @@ defmodule GPUI.Runtime do
   @spec unsubscribe(GenServer.server()) :: :ok
   def unsubscribe(runtime), do: GenServer.call(runtime, :unsubscribe, @call_timeout)
 
+  @doc """
+  A window's layout in its last complete frame, from the display (see `GPUI.Inspector`):
+  a tree synchronized just now is in it once `await_frame/3` returns.
+  """
+  @spec inspect_layout(GenServer.server(), pos_integer()) :: {:ok, map()} | {:error, term()}
+  def inspect_layout(runtime, window_id),
+    do: GenServer.call(runtime, {:inspect_layout, window_id}, @call_timeout)
+
+  @doc false
+  # Draws a window the system asks no frames of (`c:GPUI.Display.draw_window/2`).
+  @spec draw_window(GenServer.server(), pos_integer()) :: :ok | {:error, term()}
+  def draw_window(runtime, window_id),
+    do: GenServer.call(runtime, {:draw_window, window_id}, @call_timeout)
+
   @impl GenServer
   def init(opts) do
     app = Keyword.fetch!(opts, :app)
@@ -355,6 +369,19 @@ defmodule GPUI.Runtime do
         state.display,
         :await_frame_after,
         [window_id, generation, timeout],
+        from
+      )
+
+    {:noreply, state}
+  end
+
+  def handle_call({call, window_id}, from, state) when call in [:inspect_layout, :draw_window] do
+    :ok =
+      GPUI.Display.Support.reply_from_display(
+        state.display_module,
+        state.display,
+        call,
+        [window_id],
         from
       )
 

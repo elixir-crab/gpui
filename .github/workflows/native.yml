@@ -4,16 +4,17 @@ on:
   push:
     branches: [main, clean-architecture]
     paths:
-      - "native/**"
-      - "codegen/**"
-      - "apps/gpui_native/test/e2e/**"
-      - "test/support/desktop/**"
+      - "apps/*/native/**"
+      - "apps/gpui_native/lib/**"
+      - "apps/gpui_native/test/**"
       - "apps/gpui/lib/gpui/native.ex"
-      - "apps/gpui_native/lib/gpui/display_native.ex"
       - "apps/gpui/lib/gpui/runtime.ex"
       - "apps/gpui/lib/gpui/session.ex"
-      - "dev/mix/tasks/gpui.test.native.ex"
-      - "dev/mix/tasks/gpui.test.mode_switch.ex"
+      - "codegen/**"
+      - "dev/mix/tasks/gpui/test/native.ex"
+      - "dev/mix/tasks/gpui/test/mode_switch.ex"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "rust-toolchain.toml"
       - "rustq.exs"
       - "mix.exs"
@@ -21,16 +22,17 @@ on:
       - ".github/workflows/native.yml"
   pull_request:
     paths:
-      - "native/**"
-      - "codegen/**"
-      - "apps/gpui_native/test/e2e/**"
-      - "test/support/desktop/**"
+      - "apps/*/native/**"
+      - "apps/gpui_native/lib/**"
+      - "apps/gpui_native/test/**"
       - "apps/gpui/lib/gpui/native.ex"
-      - "apps/gpui_native/lib/gpui/display_native.ex"
       - "apps/gpui/lib/gpui/runtime.ex"
       - "apps/gpui/lib/gpui/session.ex"
-      - "dev/mix/tasks/gpui.test.native.ex"
-      - "dev/mix/tasks/gpui.test.mode_switch.ex"
+      - "codegen/**"
+      - "dev/mix/tasks/gpui/test/native.ex"
+      - "dev/mix/tasks/gpui/test/mode_switch.ex"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "rust-toolchain.toml"
       - "rustq.exs"
       - "mix.exs"
@@ -61,7 +63,7 @@ jobs:
       GALLIUM_DRIVER: "llvmpipe"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: elixir-vibe/actions/setup-elixir@v1
         with:
           otp-version: "29.0.2"
@@ -76,7 +78,7 @@ jobs:
       - name: Install native desktop dependencies
         run: >-
           sudo apt-get update && sudo apt-get install -y --no-install-recommends
-          dbus-x11 libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev
+          dbus-x11 inotify-tools libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev
           mesa-vulkan-drivers xdotool xvfb
       - run: mix deps.get
       - run: mix gpui.test.mode_switch
@@ -89,7 +91,7 @@ jobs:
       RUST_FONTCONFIG_DLOPEN: "1"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy,rustfmt
       - uses: elixir-vibe/actions/setup-elixir@v1

@@ -282,7 +282,7 @@ fn handle_non_stop_command(session: &mut TestSession, command: TestCommand) {
         TestCommand::Render { tree, reply } => {
             let view = session.view.clone();
             view.update(&mut session.context.cx, |root, cx| {
-                *root.window_state.tree.lock().expect("native test tree") = *tree;
+                let _ = root.window_state.replace_tree(*tree);
                 cx.notify();
             });
             session.context.run_until_parked();
@@ -361,7 +361,7 @@ fn handle_non_stop_command(session: &mut TestSession, command: TestCommand) {
             reply,
         } => {
             let result = target_bounds(&mut session.context, element_id).map(|bounds| {
-                session.context.simulate_event(gpui::ScrollWheelEvent {
+                session.context.simulate_event(gpui::ScrollEvent {
                     position: bounds.center(),
                     delta: gpui::ScrollDelta::Pixels(gpui::point(
                         gpui::px(delta_x),
@@ -369,6 +369,7 @@ fn handle_non_stop_command(session: &mut TestSession, command: TestCommand) {
                     )),
                     modifiers: gpui::Modifiers::default(),
                     touch_phase: gpui::TouchPhase::Moved,
+                    source: gpui::ScrollSource::Pointer,
                 });
                 session.context.run_until_parked();
             });

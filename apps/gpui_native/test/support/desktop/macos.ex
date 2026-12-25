@@ -11,6 +11,9 @@ defmodule GPUI.TestSupport.Desktop.MacOS do
 
   def window_id!(title), do: driver!("find-window", [title])
 
+  def await_window_closed!(window_id, _title, timeout_ms),
+    do: driver_ok!("await-window-closed", [window_id, to_string(timeout_ms)])
+
   def request_frame!(window_id, x, y),
     do: driver_ok!("move", [window_id, to_string(x), to_string(y)])
 

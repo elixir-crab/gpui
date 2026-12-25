@@ -60,3 +60,19 @@ fn set_theme<'a>(
 ) -> NifResult<Term<'a>> {
     real_gpui_disabled()
 }
+#[rustler::nif(schedule = "DirtyIo")]
+#[allow(unused_variables)]
+fn inspect_layout<'a>(
+    _runtime: ResourceArc<RuntimeResource>,
+    _window_id: u64,
+) -> NifResult<Term<'a>> {
+    real_gpui_disabled()
+}
+#[rustler::nif(schedule = "DirtyIo")]
+#[allow(unused_variables)]
+fn draw_window<'a>(
+    _runtime: ResourceArc<RuntimeResource>,
+    _window_id: u64,
+) -> NifResult<Term<'a>> {
+    real_gpui_disabled()
+}

@@ -347,9 +347,11 @@ defmodule GPUI.Session do
     case Enum.find(state.windows, &(&1.id == window_id)) do
       %WindowSpec{root: {module, assigns}} = window ->
         assigns = Map.new(assigns)
+        # `:masked` is for `GPUI.Inspector.events/2`, not part of the view's params.
+        params = Map.delete(native_event, :masked)
 
         with {:ok, result} <-
-               safe_callback(module, :handle_event, [event, native_event, assigns], nil),
+               safe_callback(module, :handle_event, [event, params, assigns], nil),
              {:ok, next_state} <-
                apply_view_result(result, native_event, state, window, module, :handle_event) do
           {native_event, next_state}

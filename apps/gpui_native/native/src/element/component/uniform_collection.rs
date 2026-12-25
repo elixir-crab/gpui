@@ -216,6 +216,7 @@ pub(crate) fn emit_change(
             window_id,
             event: event.to_string(),
             value: Some(EventValue::String(value.to_string())),
+            masked: false,
         },
     );
 }
@@ -242,6 +243,7 @@ pub(crate) fn emit_cell_change(
                 row_id.to_string(),
                 column_id.to_string(),
             ])),
+            masked: false,
         },
     );
 }

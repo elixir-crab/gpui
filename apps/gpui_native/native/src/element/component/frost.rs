@@ -5,7 +5,7 @@ pub(crate) fn render_frost(
     node: FrostComponentNode,
     context: &mut ElementRenderContext<'_, '_>,
 ) -> gpui::AnyElement {
-    use gpui::{InteractiveElement, IntoElement, ParentElement, Styled};
+    use gpui::{InteractiveElement, IntoElement, Styled};
 
     let FrostComponentNode {
         style,
@@ -34,17 +34,15 @@ pub(crate) fn render_frost(
         (opacity * 255.0).round() as u32
     }));
 
-    let mut element = crate::element::apply_generated_render_styles(gpui::div(), style)
-        .debug_selector(|| id.clone())
-        .id(id)
+    let element = crate::element::apply_generated_render_styles(gpui::div(), style)
         .relative()
         .bg(color);
+    let element = crate::element::render_inspected_children(element, 0, children, context);
 
-    for child in children {
-        element = element.child(child.render(context));
-    }
-
-    element.into_any_element()
+    element
+        .debug_selector(|| id.clone())
+        .id(id)
+        .into_any_element()
 }
 
 #[cfg(test)]

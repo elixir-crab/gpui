@@ -122,6 +122,24 @@ defmodule GPUI.Codegen.Native.Window do
     set_theme_impl(nif_env(), runtime, mode)
   end
 
+  @nif schedule: :dirty_io
+  @spec inspect_layout(
+          R.resource(RuntimeResource.t()),
+          R.u64()
+        ) :: R.nif_result(term())
+  defnif inspect_layout(runtime, window_id) do
+    inspect_layout_impl(nif_env(), runtime, window_id)
+  end
+
+  @nif schedule: :dirty_io
+  @spec draw_window(
+          R.resource(RuntimeResource.t()),
+          R.u64()
+        ) :: R.nif_result(term())
+  defnif draw_window(runtime, window_id) do
+    draw_window_impl(nif_env(), runtime, window_id)
+  end
+
   @type root :: %{
           required(:tree) => term()
         }
