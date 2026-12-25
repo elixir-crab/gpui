@@ -250,6 +250,27 @@ defmodule GPUI.Test.Native.ControlsTest do
     assert_receive {:gpui, ^ui, {:event, %{type: :change, event: "plan_changed", value: "team"}}}
   end
 
+  test "repeated radio arrows keep working without moving the focus back", %{ui: ui} do
+    render_form(ui)
+    focus(ui, "plan")
+
+    for {checked, next} <- [{"free", "team"}, {"team", "free"}, {"free", "team"}] do
+      render_form(ui, plan: checked)
+      press(ui, :arrow_right)
+      assert_receive {:gpui, ^ui, {:event, %{event: "plan_changed", value: ^next}}}
+    end
+  end
+
+  test "arrows held with a command modifier leave the radio choice alone", %{ui: ui} do
+    render_form(ui)
+    focus(ui, "plan")
+
+    for key <- ["cmd-right", "ctrl-right", "alt-right"] do
+      press(ui, key)
+      refute_receive {:gpui, ^ui, {:event, %{event: "plan_changed"}}}
+    end
+  end
+
   test "radio navigation follows controlled option order after rerender", %{ui: ui} do
     render_form(ui,
       plan: "team",

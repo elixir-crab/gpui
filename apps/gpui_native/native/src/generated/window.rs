@@ -170,6 +170,36 @@ fn set_theme<'a>(
 ) -> NifResult<Term<'a>> {
     set_theme_impl(env, runtime, mode)
 }
+#[rustler::nif(schedule = "DirtyIo")]
+#[allow(unused_variables)]
+fn inspect_layout<'a>(
+    env: Env<'a>,
+    runtime: ResourceArc<RuntimeResource>,
+    window_id: u64,
+) -> NifResult<Term<'a>> {
+    inspect_layout_impl(env, runtime, window_id)
+}
+#[rustler::nif(schedule = "DirtyIo")]
+#[allow(unused_variables)]
+fn draw_window<'a>(
+    env: Env<'a>,
+    runtime: ResourceArc<RuntimeResource>,
+    window_id: u64,
+) -> NifResult<Term<'a>> {
+    draw_window_impl(env, runtime, window_id)
+}
+#[rustler::nif(schedule = "DirtyIo")]
+#[allow(unused_variables)]
+fn inject_input<'a>(
+    env: Env<'a>,
+    runtime: ResourceArc<RuntimeResource>,
+    window_id: u64,
+    names: Vec<String>,
+    numbers: Vec<f64>,
+    modifiers: Vec<String>,
+) -> NifResult<Term<'a>> {
+    inject_input_impl(env, runtime, window_id, names, numbers, modifiers)
+}
 fn decode_update<'a>(request: UpdateRequest<'a>) -> NifResult<(u64, ElementNode)> {
     match decode_element_node(request.tree) {
         Ok(tree) => Ok((request.window_id, tree)),

@@ -189,11 +189,13 @@ pub(crate) fn open_window_impl<'a>(
     let min_size = min_width.zip(min_height);
     let commands = validate_window_commands(commands)?;
     let shared_window = Arc::new(WindowState::new(tree, commands));
+    // The window opens drawing its first tree, of this generation.
+    let generation = shared_window.tree_generation();
     let (reply, receiver) = std::sync::mpsc::sync_channel(1);
 
     let command = WindowCommand::Open {
         runtime_id: runtime.id,
-        title: title.clone(),
+        title,
         window_id,
         width,
         height,
@@ -210,7 +212,7 @@ pub(crate) fn open_window_impl<'a>(
 
     encode_command_result(
         env,
-        execute_window_command(&runtime, command, receiver).map(|()| title),
+        execute_window_command(&runtime, command, receiver).map(|()| generation),
     )
 }
 
@@ -256,9 +258,15 @@ pub(crate) fn update_window_impl<'a>(
         reply,
     };
 
+    // The tree's generation: what layouts of the frames drawing it report.
     encode_command_result(
         env,
-        execute_window_command(&runtime, command, receiver).map(|()| window_id),
+        execute_window_command_with_timeout(
+            &runtime,
+            command,
+            receiver,
+            std::time::Duration::from_secs(5),
+        ),
     )
 }
 
@@ -308,6 +316,25 @@ pub(crate) fn await_frame_impl<'a>(
             std::time::Duration::from_millis(timeout_ms),
         )
         .map(|()| window_id),
+    )
+}
+
+#[cfg(feature = "real-gpui")]
+pub(crate) fn draw_window_impl<'a>(
+    env: Env<'a>,
+    runtime: ResourceArc<RuntimeResource>,
+    window_id: u64,
+) -> NifResult<Term<'a>> {
+    let (reply, receiver) = std::sync::mpsc::sync_channel(1);
+    let command = WindowCommand::Draw {
+        runtime_id: runtime.id,
+        window_id,
+        reply,
+    };
+
+    encode_command_result(
+        env,
+        execute_window_command(&runtime, command, receiver).map(|()| window_id),
     )
 }
 
@@ -435,7 +462,10 @@ pub(crate) fn set_theme_impl<'a>(
     )
 }
 
-fn encode_command_result<T: Encoder>(env: Env, result: Result<T, String>) -> NifResult<Term> {
+pub(crate) fn encode_command_result<T: Encoder>(
+    env: Env,
+    result: Result<T, String>,
+) -> NifResult<Term> {
     match result {
         Ok(value) => Ok((atoms::ok(), value).encode(env)),
         Err(reason) => Ok((atoms::error(), reason).encode(env)),
@@ -443,7 +473,7 @@ fn encode_command_result<T: Encoder>(env: Env, result: Result<T, String>) -> Nif
 }
 
 #[cfg(feature = "real-gpui")]
-fn execute_window_command(
+pub(crate) fn execute_window_command(
     runtime: &ResourceArc<RuntimeResource>,
     command: WindowCommand,
     receiver: std::sync::mpsc::Receiver<Result<(), String>>,
@@ -495,12 +525,15 @@ pub(crate) fn put_resource_impl<'a>(
     } = request;
     let raster = decode_raster_resource(resource)?;
     raster.validate()?;
-    runtime
+    // Converted before taking the lock, which drawing also needs.
+    let image = raster.into_render_image();
+    let replaced = runtime
         .state
         .resources
         .lock()
         .map_err(|_| rustler::Error::Term(Box::new("runtime_lock_failed")))?
-        .insert(resource_id.clone(), raster);
+        .insert(resource_id.clone(), image);
+    release_image(&runtime, replaced);
     Ok((atoms::ok(), resource_id).encode(env))
 }
 
@@ -511,13 +544,28 @@ pub(crate) fn drop_resource_impl<'a>(
     request: DropRequest,
 ) -> NifResult<Term<'a>> {
     let resource_id = request.resource_id;
-    runtime
+    let removed = runtime
         .state
         .resources
         .lock()
         .map_err(|_| rustler::Error::Term(Box::new("runtime_lock_failed")))?
         .remove(&resource_id);
+    release_image(&runtime, removed);
     Ok((atoms::ok(), resource_id).encode(env))
+}
+
+/// Asks every window to free the GPU texture of an image that is no longer a resource.
+/// Fire-and-forget: a stopped runtime has no textures left to free.
+#[cfg(feature = "real-gpui")]
+fn release_image(
+    runtime: &ResourceArc<RuntimeResource>,
+    image: Option<std::sync::Arc<crate::gpui::RenderImage>>,
+) {
+    if let Some(image) = image {
+        let _ = runtime
+            .command_tx
+            .unbounded_send(WindowCommand::DropImage { image });
+    }
 }
 
 pub(crate) fn inject_event_impl<'a>(
@@ -592,6 +640,7 @@ pub(crate) fn inject_event_impl<'a>(
                     window_id,
                     event: event_name,
                     value,
+                    masked: false,
                 },
             )?;
         }

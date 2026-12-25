@@ -32,15 +32,11 @@ pub(crate) fn render_edge_fade(
     #[cfg(not(feature = "components"))]
     let color: gpui::Hsla = gpui::rgba(0x000000ff).into();
     let transparent = color.opacity(0.0);
-    let mut element = crate::element::apply_generated_render_styles(div(), style)
-        .debug_selector(|| id.clone())
-        .id(id)
+    let element = crate::element::apply_generated_render_styles(div(), style)
         .relative()
         .overflow_hidden();
-
-    for child in children {
-        element = element.child(child.render(context));
-    }
+    let element = crate::element::render_inspected_children(element, 0, children, context);
+    let mut element = element.debug_selector(|| id.clone()).id(id);
 
     for edge in edges {
         let angle = match edge.as_str() {

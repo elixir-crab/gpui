@@ -77,6 +77,10 @@ defmodule GPUI.TestSupport.Desktop do
   def window!(%__MODULE__{} = desktop, title) when is_binary(title),
     do: call(desktop, {:window, title})
 
+  def await_window_closed!(%__MODULE__{} = desktop, %Window{} = window, timeout_ms \\ 5_000)
+      when is_integer(timeout_ms) and timeout_ms > 0,
+      do: call(desktop, {:await_window_closed, window, timeout_ms}, timeout_ms + 5_000)
+
   def window_info!(%__MODULE__{} = desktop, %Window{} = window),
     do: call(desktop, {:window_info, window})
 
@@ -212,6 +216,15 @@ defmodule GPUI.TestSupport.Desktop do
     {:reply, window, %{state | windows: Map.put(state.windows, id, window)}}
   end
 
+  defp command(
+         {:await_window_closed, %Window{desktop_ref: ref, id: id, title: title}, timeout_ms},
+         state
+       )
+       when ref == state.ref do
+    reply = state.backend.await_window_closed!(id, title, timeout_ms)
+    {:reply, reply, %{state | windows: Map.delete(state.windows, id)}}
+  end
+
   defp command({:window_info, window}, state), do: backend_reply(state, window, :window_info!, [])
 
   defp command({:request_frame, window}, state),
@@ -248,8 +261,8 @@ defmodule GPUI.TestSupport.Desktop do
     {:reply, apply(state.backend, function, [id | args]), state}
   end
 
-  defp call(%__MODULE__{} = desktop, command),
-    do: GenServer.call(desktop.pid, {:command, desktop.ref, command}, 10_000)
+  defp call(%__MODULE__{} = desktop, command, timeout \\ 10_000),
+    do: GenServer.call(desktop.pid, {:command, desktop.ref, command}, timeout)
 
   defp point!(opts), do: Keyword.fetch!(opts, :at)
   defp handle(state), do: %__MODULE__{pid: self(), ref: state.ref}

@@ -45,6 +45,26 @@ impl ComponentUniformCollection {
         }
     }
 
+    /// Scrolls to the top the item the inspector asked for (`Inspector::request_reveal`):
+    /// its position among the `loaded` items, the first of them at list index `offset`.
+    pub(crate) fn reveal_requested(
+        &self,
+        runtime: &crate::SharedRuntime,
+        window_id: u64,
+        id: &str,
+        offset: usize,
+        loaded: usize,
+    ) {
+        if let Some(position) = runtime
+            .inspector
+            .take_reveal(window_id, id)
+            .filter(|position| *position < loaded)
+        {
+            self.scroll_handle
+                .scroll_to_item(offset.saturating_add(position), gpui::ScrollStrategy::Top);
+        }
+    }
+
     pub(crate) fn reset_range_without_event(&mut self, range_event: Option<&str>) {
         if range_event.is_none() {
             self.last_requested_range = None;
@@ -216,6 +236,7 @@ pub(crate) fn emit_change(
             window_id,
             event: event.to_string(),
             value: Some(EventValue::String(value.to_string())),
+            masked: false,
         },
     );
 }
@@ -242,6 +263,7 @@ pub(crate) fn emit_cell_change(
                 row_id.to_string(),
                 column_id.to_string(),
             ])),
+            masked: false,
         },
     );
 }

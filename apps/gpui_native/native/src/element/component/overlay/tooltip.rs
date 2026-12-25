@@ -10,6 +10,15 @@ pub(crate) fn render_tooltip(
     use gpui_component::tooltip::Tooltip;
     use std::time::Duration;
 
+    let inspecting = context.runtime.inspector.enabled();
+    let tree_index = context.current_tree_index();
+    let trigger_at = if inspecting {
+        super::slot_position(tree_index, &node.children, |child| {
+            matches!(child, crate::ElementNode::TooltipTriggerComponent(_))
+        })
+    } else {
+        0
+    };
     let trigger = match tooltip_trigger(node.children) {
         Some(trigger) => trigger,
         None => return invalid_slots(),
@@ -18,7 +27,12 @@ pub(crate) fn render_tooltip(
     let tooltip_text = text.clone();
     let mut element = crate::apply_generated_render_styles(gpui::div(), node.style)
         .id(node.id)
-        .child(render_tooltip_trigger(trigger, context));
+        .child({
+            if inspecting {
+                context.enter_tree(trigger_at);
+            }
+            render_tooltip_trigger(trigger, context)
+        });
     element = if node.hoverable {
         element.hoverable_tooltip(move |window, cx| {
             Tooltip::new(tooltip_text.clone()).build(window, cx)

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- Arrow keys in a radio group check the next or previous enabled option, wrapping
+  at the ends.
+
 ## 0.2.0-rc.1 - 2026-09-02
 
 ### Breaking changes

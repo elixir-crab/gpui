@@ -13,6 +13,23 @@ pub(crate) struct CommandBinding {
     shortcut: gpui::KeybindingKeystroke,
 }
 
+/// The operating system whose shortcut conventions `secondary-` follows. The NIF
+/// only runs native hosts, so the build target decides it.
+#[cfg(feature = "real-gpui")]
+pub(crate) fn host_os() -> gpui::OperatingSystem {
+    if cfg!(target_os = "macos") {
+        gpui::OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        gpui::OperatingSystem::Windows
+    } else if cfg!(target_os = "linux") {
+        gpui::OperatingSystem::Linux
+    } else if cfg!(target_os = "freebsd") {
+        gpui::OperatingSystem::FreeBsd
+    } else {
+        gpui::OperatingSystem::Unknown
+    }
+}
+
 #[cfg(feature = "real-gpui")]
 impl CommandBinding {
     pub(crate) fn new(id: String, shortcut: String) -> Result<Self, &'static str> {
@@ -25,7 +42,8 @@ impl CommandBinding {
             .map(|part| if part == "primary" { "secondary" } else { part })
             .collect::<Vec<_>>()
             .join("-");
-        let shortcut = gpui::Keystroke::parse(&shortcut).map_err(|_error| "invalid_command")?;
+        let shortcut = gpui::Keystroke::parse_with_os(&shortcut, host_os())
+            .map_err(|_error| "invalid_command")?;
         if !(shortcut.modifiers.platform || shortcut.modifiers.control || shortcut.modifiers.alt) {
             return Err("invalid_command");
         }
@@ -56,7 +74,8 @@ mod command_tests {
     fn primary_shortcuts_use_gpui_platform_matching() {
         let command = CommandBinding::new("refresh".to_string(), "primary-r".to_string())
             .expect("valid command");
-        let matching = zed_gpui::Keystroke::parse("secondary-r").expect("valid keystroke");
+        let matching = zed_gpui::Keystroke::parse_with_os("secondary-r", super::host_os())
+            .expect("valid keystroke");
         let unmodified = zed_gpui::Keystroke::parse("r").expect("valid keystroke");
 
         assert!(command.matches(&matching));
@@ -75,7 +94,13 @@ mod command_tests {
 
 #[cfg(feature = "real-gpui")]
 pub(crate) struct WindowState {
-    pub(crate) tree: Mutex<ElementNode>,
+    tree: Mutex<ElementNode>,
+    /// The window's tree generation `tree` is (a dialog's content: of the window's tree it
+    /// is part of), written with `tree` under its lock: what a frame drawing it drew.
+    tree_generation: std::sync::atomic::AtomicU64,
+    /// Absolute pre-order tree position of `tree`'s root (0 for a window root, or the
+    /// `:ui_dialog_content` node's position for a dialog root), written with `tree`.
+    tree_base: std::sync::atomic::AtomicUsize,
     commands: Vec<CommandBinding>,
     requested_generation: std::sync::atomic::AtomicU64,
     rendered_generation: std::sync::atomic::AtomicU64,
@@ -90,6 +115,8 @@ impl WindowState {
     pub(crate) fn new(tree: ElementNode, commands: Vec<CommandBinding>) -> Self {
         Self {
             tree: Mutex::new(tree),
+            tree_generation: std::sync::atomic::AtomicU64::new(1),
+            tree_base: std::sync::atomic::AtomicUsize::new(0),
             commands,
             requested_generation: std::sync::atomic::AtomicU64::new(1),
             rendered_generation: std::sync::atomic::AtomicU64::new(0),
@@ -97,6 +124,48 @@ impl WindowState {
             completed_frame_generation: std::sync::atomic::AtomicU64::new(0),
             frame_waiters: Mutex::new(Vec::new()),
             next_frame_waiters: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Replaces the window's tree, returning its new generation.
+    pub(crate) fn replace_tree(&self, tree: ElementNode) -> Option<u64> {
+        use std::sync::atomic::Ordering;
+
+        let mut guard = self.tree.lock().ok()?;
+        *guard = tree;
+        let generation = self.requested_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.tree_generation.store(generation, Ordering::Release);
+        Some(generation)
+    }
+
+    /// Replaces a dialog content view's tree with the window generation and absolute tree
+    /// position of its `:ui_dialog_content` node.
+    #[cfg(feature = "components")]
+    pub(crate) fn set_tree(&self, tree: ElementNode, generation: u64, tree_base: usize) {
+        use std::sync::atomic::Ordering;
+
+        if let Ok(mut guard) = self.tree.lock() {
+            *guard = tree;
+            self.tree_generation.store(generation, Ordering::Release);
+            self.tree_base.store(tree_base, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn tree_generation(&self) -> u64 {
+        self.tree_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn tree(&self) -> (ElementNode, u64, usize) {
+        use std::sync::atomic::Ordering;
+
+        match self.tree.lock() {
+            Ok(tree) => (
+                tree.clone(),
+                self.tree_generation(),
+                self.tree_base.load(Ordering::Acquire),
+            ),
+            Err(_) => (ElementNode::empty_root(), 0, 0),
         }
     }
 }
@@ -112,6 +181,8 @@ pub(crate) struct ElixirRoot {
     pub(crate) window_state: SharedWindow,
     pub(crate) runtime: SharedRuntime,
     pub(crate) window_id: u64,
+    inspect_layer: u64,
+    id_namespace: String,
     input_entities: HashMap<String, gpui::Entity<NativeTextInput>>,
     #[cfg(feature = "components")]
     pub(crate) components: crate::element::component_registry::ComponentRegistry,
@@ -121,11 +192,11 @@ pub(crate) struct ElixirRoot {
     blur_window: bool,
     observe_commands: bool,
     #[cfg(feature = "components")]
-    render_dialog_layer: bool,
-    #[cfg(feature = "components")]
     dialog_focus: Option<gpui::FocusHandle>,
     #[cfg(feature = "components")]
     dialog_key_handler: Option<DialogKeyHandler>,
+    #[cfg(feature = "components")]
+    dialog_config: Option<Arc<Mutex<crate::element::component_registry::DialogConfig>>>,
 }
 
 #[cfg(feature = "real-gpui")]
@@ -141,6 +212,8 @@ impl ElixirRoot {
             window_state,
             runtime,
             window_id,
+            inspect_layer: crate::inspect::CONTENT_LAYER,
+            id_namespace: "root".to_string(),
             input_entities: HashMap::new(),
             #[cfg(feature = "components")]
             components: crate::element::component_registry::ComponentRegistry::default(),
@@ -150,11 +223,11 @@ impl ElixirRoot {
             blur_window,
             observe_commands: true,
             #[cfg(feature = "components")]
-            render_dialog_layer: true,
-            #[cfg(feature = "components")]
             dialog_focus: None,
             #[cfg(feature = "components")]
             dialog_key_handler: None,
+            #[cfg(feature = "components")]
+            dialog_config: None,
         }
     }
 
@@ -165,12 +238,16 @@ impl ElixirRoot {
         window_id: u64,
         focus: gpui::FocusHandle,
         key_handler: DialogKeyHandler,
+        config: Arc<Mutex<crate::element::component_registry::DialogConfig>>,
     ) -> Self {
+        let layer = crate::inspect::next_dialog_layer();
         let mut root = Self::new(window_state, runtime, window_id, false, false);
-        root.render_dialog_layer = false;
+        root.inspect_layer = layer;
+        root.id_namespace = format!("dialog-{layer}");
         root.observe_commands = false;
         root.dialog_focus = Some(focus);
         root.dialog_key_handler = Some(key_handler);
+        root.dialog_config = Some(config);
         root
     }
 
@@ -251,6 +328,25 @@ impl ElixirRoot {
 }
 
 #[cfg(feature = "real-gpui")]
+impl Drop for ElixirRoot {
+    fn drop(&mut self) {
+        #[cfg(feature = "components")]
+        if self.inspect_layer != crate::inspect::CONTENT_LAYER {
+            self.runtime
+                .inspector
+                .forget_layer(self.window_id, self.inspect_layer);
+            let input_prefix = format!(
+                "gpui-elixir-input-{}-{}-",
+                self.window_id, self.id_namespace
+            );
+            if let Ok(mut input_values) = self.runtime.input_values.lock() {
+                input_values.retain(|input_id, _value| !input_id.starts_with(&input_prefix));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "real-gpui")]
 impl gpui::Render for ElixirRoot {
     fn render(
         &mut self,
@@ -260,33 +356,35 @@ impl gpui::Render for ElixirRoot {
         self.observe_commands(_window, cx);
         self.observe_window_activation(_window, cx);
 
-        let tree = self
-            .window_state
-            .tree
-            .lock()
-            .map(|tree| tree.clone())
-            .unwrap_or_else(|_| ElementNode::empty_root());
+        let (tree, generation, tree_base) = self.window_state.tree();
         let mut active_input_ids = HashSet::new();
         #[cfg(feature = "components")]
         self.components.begin_render();
-        let element = tree.render(&mut ElementRenderContext {
-            runtime: self.runtime.clone(),
-            window_id: self.window_id,
-            next_element_id: 0,
-            id_namespace: "root".to_string(),
-            active_input_ids: &mut active_input_ids,
-            input_entities: &mut self.input_entities,
-            #[cfg(feature = "components")]
-            components: &mut self.components,
-            window: _window,
-            cx,
+        let layer = self.inspect_layer;
+        let element = crate::inspect::in_layer(layer, generation, || {
+            tree.render(&mut ElementRenderContext {
+                runtime: self.runtime.clone(),
+                window_id: self.window_id,
+                next_element_id: 0,
+                tree_index: tree_base,
+                id_namespace: self.id_namespace.clone(),
+                active_input_ids: &mut active_input_ids,
+                input_entities: &mut self.input_entities,
+                #[cfg(feature = "components")]
+                components: &mut self.components,
+                window: _window,
+                cx,
+            })
         });
         self.input_entities
             .retain(|input_id, _entity| active_input_ids.contains(input_id));
         #[cfg(feature = "components")]
         self.components.finish_render(_window, cx);
 
-        let input_prefix = format!("gpui-elixir-input-{}-root-", self.window_id);
+        let input_prefix = format!(
+            "gpui-elixir-input-{}-{}-",
+            self.window_id, self.id_namespace
+        );
         if let Ok(mut input_values) = self.runtime.input_values.lock() {
             input_values.retain(|input_id, _value| {
                 !input_id.starts_with(&input_prefix) || active_input_ids.contains(input_id)
@@ -294,40 +392,71 @@ impl gpui::Render for ElixirRoot {
         }
 
         #[cfg(feature = "components")]
-        if self.render_dialog_layer {
-            use gpui::{IntoElement, ParentElement};
-
-            let element = gpui::div()
-                .child(element)
-                .children(gpui_component::Root::render_dialog_layer(_window, cx))
-                .into_any_element();
-            return acknowledge_frame(element, self.window_state.clone());
-        }
-
-        #[cfg(feature = "components")]
         if let (Some(focus), Some(key_handler)) =
             (self.dialog_focus.clone(), self.dialog_key_handler.clone())
         {
-            use gpui::{InteractiveElement, IntoElement, ParentElement};
+            use gpui::{InteractiveElement, IntoElement, ParentElement, Styled};
 
+            // Recorded inside the dialog's own layer right after `begin_frame` runs, so
+            // it never wipes or leaks into the content layer and shares the dialog's
+            // generation and paint order.
+            let panel_observer = self
+                .dialog_config
+                .as_ref()
+                .filter(|_| self.runtime.inspector.enabled())
+                .and_then(|config| config.lock().ok().map(|config| config.clone()))
+                .map(|config| {
+                    crate::inspect::layer_observer(
+                        crate::inspect::InspectMeta {
+                            id: Some(config.id),
+                            role: Some("dialog".to_string()),
+                            focus: Some(focus.clone()),
+                            ..crate::inspect::InspectMeta::leaf(
+                                config.tree_index,
+                                "ui_dialog",
+                                Some(config.title),
+                                None,
+                            )
+                        },
+                        self.runtime.clone(),
+                        (self.window_id, self.inspect_layer),
+                    )
+                });
             let element = gpui::div()
                 .id("gpui-elixir-dialog-content")
+                .relative()
                 .track_focus(&focus.tab_stop(true))
                 .on_key_down(move |event, window, cx| key_handler(event, window, cx))
+                .children(panel_observer)
                 .child(element)
                 .into_any_element();
-            return acknowledge_frame(element, self.window_state.clone());
+            return acknowledge_frame(element, self, generation);
         }
 
-        acknowledge_frame(element, self.window_state.clone())
+        acknowledge_frame(element, self, generation)
     }
 }
 
 #[cfg(feature = "real-gpui")]
-fn acknowledge_frame(element: gpui::AnyElement, window_state: SharedWindow) -> gpui::AnyElement {
+fn acknowledge_frame(
+    element: gpui::AnyElement,
+    root: &ElixirRoot,
+    generation: u64,
+) -> gpui::AnyElement {
     use gpui::{IntoElement, ParentElement, Styled};
     use std::sync::atomic::Ordering;
 
+    let element = crate::inspect::frame_bracket(
+        element,
+        root.runtime.clone(),
+        root.window_id,
+        root.inspect_layer,
+        generation,
+    );
+    let window_state = root.window_state.clone();
+    let is_content = root.inspect_layer == crate::inspect::CONTENT_LAYER;
+    let clear_runtime = root.runtime.clone();
+    let window_id = root.window_id;
     let barrier = gpui::canvas(
         move |_bounds, window, _cx| {
             let generation = window_state.requested_generation.load(Ordering::Acquire);
@@ -340,7 +469,12 @@ fn acknowledge_frame(element: gpui::AnyElement, window_state: SharedWindow) -> g
                 complete_frame(&window_state, generation, frame_generation)
             });
         },
-        |_bounds, _prepaint, _window, _cx| {},
+        move |_bounds, _prepaint, _window, _cx| {
+            // Drop any reveal targeting a collection that did not render in this frame.
+            if is_content {
+                clear_runtime.inspector.clear_reveals(window_id);
+            }
+        },
     )
     .absolute()
     .size_full();
@@ -438,7 +572,8 @@ pub(crate) enum WindowCommand {
         runtime_id: u64,
         window_id: u64,
         tree: Box<ElementNode>,
-        reply: WindowCommandReply,
+        /// Answered with the tree's generation.
+        reply: WindowGenerationReply,
     },
     Close {
         runtime_id: u64,
@@ -461,6 +596,17 @@ pub(crate) enum WindowCommand {
         generation: u64,
         reply: WindowCommandReply,
     },
+    Draw {
+        runtime_id: u64,
+        window_id: u64,
+        reply: WindowCommandReply,
+    },
+    Inject {
+        runtime_id: u64,
+        window_id: u64,
+        inputs: Vec<crate::inspect::InjectedAction>,
+        reply: WindowCommandReply,
+    },
     ShutdownRuntime {
         runtime_id: u64,
         reply: Option<WindowCommandReply>,
@@ -476,6 +622,10 @@ pub(crate) enum WindowCommand {
     },
     PlatformClosed {
         platform_id: gpui::WindowId,
+    },
+    /// Frees the GPU texture of an image that is no longer installed as a resource.
+    DropImage {
+        image: std::sync::Arc<gpui::RenderImage>,
     },
 }
 
@@ -493,6 +643,18 @@ struct ManagedWindow {
     runtime: SharedRuntime,
 }
 
+/// A window GPUI opens on its next tick. The command loop awaits it before the
+/// next command, so later commands for the window find it registered.
+#[cfg(feature = "real-gpui")]
+struct PendingOpen {
+    key: WindowKey,
+    task: gpui::Task<gpui::Result<gpui::WindowHandle<NativeWindowRoot>>>,
+    view: gpui::Entity<ElixirRoot>,
+    state: SharedWindow,
+    runtime: SharedRuntime,
+    reply: WindowCommandReply,
+}
+
 #[cfg(feature = "real-gpui")]
 type WindowKey = (u64, u64);
 
@@ -507,7 +669,7 @@ pub(crate) fn run_gpui(
     let application = gpui_platform::application().with_quit_mode(gpui::QuitMode::Explicit);
 
     #[cfg(feature = "components")]
-    let application = application.with_assets(gpui_component_assets::Assets);
+    let application = application.with_assets(gpui_kit_assets::Assets);
 
     application.run(move |cx: &mut App| {
         #[cfg(feature = "components")]
@@ -525,7 +687,23 @@ pub(crate) fn run_gpui(
             let mut identity: Option<(String, String)> = None;
 
             while let Some(command) = commands.next().await {
-                cx.update(|cx| handle_window_command(command, &mut windows, &mut identity, cx));
+                let pending =
+                    cx.update(|cx| handle_window_command(command, &mut windows, &mut identity, cx));
+
+                if let Some(pending) = pending {
+                    let result = pending.task.await.map(|handle| {
+                        windows.insert(
+                            pending.key,
+                            ManagedWindow {
+                                handle,
+                                view: pending.view,
+                                state: pending.state,
+                                runtime: pending.runtime,
+                            },
+                        );
+                    });
+                    send_reply(pending.reply, result.map_err(|error| error.to_string()));
+                }
             }
         })
         .detach();
@@ -541,7 +719,9 @@ fn handle_window_command(
     windows: &mut HashMap<WindowKey, ManagedWindow>,
     identity: &mut Option<(String, String)>,
     cx: &mut gpui::App,
-) {
+) -> Option<PendingOpen> {
+    let mut pending = None;
+
     match command {
         WindowCommand::Open {
             runtime_id,
@@ -561,10 +741,11 @@ fn handle_window_command(
         } => {
             let key = (runtime_id, window_id);
             if let Some(window) = windows.remove(&key) {
+                clear_window_state(&window.runtime, window_id);
                 let _ = close_managed_window(window, cx);
             }
 
-            let result = open_gpui_window(
+            let (task, view) = open_gpui_window(
                 WindowOpenConfig {
                     title,
                     window_id,
@@ -580,19 +761,16 @@ fn handle_window_command(
                 window_state.clone(),
                 runtime.clone(),
                 cx,
-            )
-            .map(|(handle, view)| {
-                windows.insert(
-                    key,
-                    ManagedWindow {
-                        handle,
-                        view,
-                        state: window_state,
-                        runtime,
-                    },
-                );
+            );
+
+            pending = Some(PendingOpen {
+                key,
+                task,
+                view,
+                state: window_state,
+                runtime,
+                reply,
             });
-            send_reply(reply, result);
         }
         WindowCommand::Update {
             runtime_id,
@@ -601,7 +779,7 @@ fn handle_window_command(
             reply,
         } => {
             let result = update_gpui_window(windows, (runtime_id, window_id), *tree, cx);
-            send_reply(reply, result);
+            let _ = reply.send(result);
         }
         WindowCommand::Close {
             runtime_id,
@@ -627,6 +805,23 @@ fn handle_window_command(
             generation,
             reply,
         } => await_gpui_frame_after(windows, (runtime_id, window_id), generation, reply),
+        WindowCommand::Draw {
+            runtime_id,
+            window_id,
+            reply,
+        } => {
+            let result = draw_gpui_window(windows, (runtime_id, window_id), cx);
+            send_reply(reply, result);
+        }
+        WindowCommand::Inject {
+            runtime_id,
+            window_id,
+            inputs,
+            reply,
+        } => {
+            let result = inject_gpui_input(windows, (runtime_id, window_id), inputs, cx);
+            send_reply(reply, result);
+        }
         WindowCommand::ShutdownRuntime { runtime_id, reply } => {
             let keys = windows
                 .keys()
@@ -668,7 +863,15 @@ fn handle_window_command(
         WindowCommand::PlatformClosed { platform_id } => {
             handle_platform_window_closed(windows, platform_id);
         }
+        WindowCommand::DropImage { image } => {
+            cx.drop_image(image, None);
+            // GPUI can present the last scene again without drawing, and that scene may
+            // still use the freed texture.
+            cx.refresh_windows();
+        }
     }
+
+    pending
 }
 
 #[cfg(feature = "components")]
@@ -701,6 +904,18 @@ fn set_component_theme(
 }
 
 #[cfg(feature = "real-gpui")]
+fn clear_window_state(runtime: &SharedRuntime, window_id: u64) {
+    runtime.inspector.forget(window_id);
+    let input_prefix = format!("gpui-elixir-input-{window_id}-");
+    if let Ok(mut input_values) = runtime.input_values.lock() {
+        input_values.retain(|input_id, _value| !input_id.starts_with(&input_prefix));
+    }
+    if let Ok(mut focus_handles) = runtime.focus_handles.lock() {
+        focus_handles.retain(|(id, _element_id), _handle| *id != window_id);
+    }
+}
+
+#[cfg(feature = "real-gpui")]
 fn handle_platform_window_closed(
     windows: &mut HashMap<WindowKey, ManagedWindow>,
     platform_id: gpui::WindowId,
@@ -711,6 +926,7 @@ fn handle_platform_window_closed(
 
     if let Some(key) = key {
         if let Some(window) = windows.remove(&key) {
+            clear_window_state(&window.runtime, key.1);
             let _ = push_event(
                 &window.runtime,
                 NativeEvent::WindowClosed { window_id: key.1 },
@@ -724,25 +940,21 @@ fn send_reply(reply: WindowCommandReply, result: Result<(), String>) {
     let _ = reply.send(result);
 }
 
+/// Gives the window its new tree; returns the tree's generation.
 #[cfg(feature = "real-gpui")]
 fn update_gpui_window(
     windows: &mut HashMap<WindowKey, ManagedWindow>,
     key: WindowKey,
     tree: ElementNode,
     cx: &mut gpui::App,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let window = windows
         .get(&key)
         .ok_or_else(|| "unknown_window".to_string())?;
-    *window
+    let generation = window
         .state
-        .tree
-        .lock()
-        .map_err(|_| "runtime_lock_failed".to_string())? = tree;
-    window
-        .state
-        .requested_generation
-        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        .replace_tree(tree)
+        .ok_or_else(|| "runtime_lock_failed".to_string())?;
 
     let view = window.view.clone();
 
@@ -753,7 +965,9 @@ fn update_gpui_window(
             cx.refresh_windows();
         });
     });
-    result.map_err(|error| error.to_string())
+    result
+        .map(|()| generation)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(feature = "real-gpui")]
@@ -777,6 +991,34 @@ fn await_gpui_frame(
         target,
         reply,
     );
+}
+
+/// Draws a window now, for a read of one the system asks no frames of (other windows cover
+/// it), and completes that frame: `acknowledge_frame` leaves that to the next frame the
+/// system asks for, which comes only once the window can be seen.
+#[cfg(feature = "real-gpui")]
+fn draw_gpui_window(
+    windows: &HashMap<WindowKey, ManagedWindow>,
+    key: WindowKey,
+    cx: &mut gpui::App,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+
+    let window = windows.get(&key).ok_or("unknown_window")?;
+    // Read before drawing: the tree may be replaced from another thread meanwhile.
+    let generation = window.state.requested_generation.load(Ordering::Acquire);
+    gpui::AnyWindowHandle::from(window.handle)
+        .update(cx, |_root, native_window, cx| {
+            native_window.refresh();
+            native_window.draw(cx).clear(cx);
+        })
+        .map_err(|error| error.to_string())?;
+    let drawn = window
+        .state
+        .scheduled_frame_generation
+        .load(Ordering::Acquire);
+    complete_frame(&window.state, generation, drawn);
+    Ok(())
 }
 
 #[cfg(feature = "real-gpui")]
@@ -819,6 +1061,107 @@ fn await_gpui_frame_after(
     );
 }
 
+/// The window's content bounds in window coordinates: upstream windows draw from
+/// `(0, 0)` across the full viewport.
+#[cfg(feature = "real-gpui")]
+pub(crate) fn content_bounds(window: &gpui::Window) -> gpui::Bounds<gpui::Pixels> {
+    gpui::Bounds {
+        origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+        size: window.viewport_size(),
+    }
+}
+
+/// Reports the modifier keys held, as a platform does around a keystroke. Not around pointer
+/// input: those events carry their modifiers, and GPUI takes a modifier pressed and released
+/// with no key between for a keystroke of its own, which can trigger a binding.
+#[cfg(feature = "real-gpui")]
+fn dispatch_modifiers(window: &mut gpui::Window, modifiers: gpui::Modifiers, cx: &mut gpui::App) {
+    window.dispatch_event(
+        gpui::PlatformInput::ModifiersChanged(gpui::ModifiersChangedEvent {
+            modifiers,
+            capslock: gpui::Capslock { on: false },
+        }),
+        cx,
+    );
+}
+
+#[cfg(feature = "real-gpui")]
+fn inject_gpui_input(
+    windows: &HashMap<WindowKey, ManagedWindow>,
+    key: WindowKey,
+    inputs: Vec<crate::inspect::InjectedAction>,
+    cx: &mut gpui::App,
+) -> Result<(), String> {
+    use crate::inspect::InjectedAction;
+
+    let window = windows
+        .get(&key)
+        .ok_or_else(|| "unknown_window".to_string())?;
+    let runtime = window.runtime.clone();
+    let view = window.view.clone();
+    let handle: gpui::AnyWindowHandle = window.handle.into();
+    handle
+        .update(cx, |_root, native_window, cx| {
+            for input in inputs {
+                match input {
+                    InjectedAction::Platform(input) => {
+                        let input = crate::inspect::to_window_position(
+                            input,
+                            content_bounds(native_window).origin,
+                        );
+                        native_window.dispatch_event(input, cx);
+                    }
+                    // Pressed and released, as a keyboard does: a focused button activates
+                    // on the release of Enter or Space. The release runs on a later turn of
+                    // the main loop, as the platform's does, once what the press started
+                    // (a text field's edit) has run.
+                    InjectedAction::Keystroke(keystroke) => {
+                        let has_modifiers = keystroke.modifiers != gpui::Modifiers::none();
+                        if has_modifiers {
+                            dispatch_modifiers(native_window, keystroke.modifiers, cx);
+                        }
+                        native_window.dispatch_keystroke(keystroke.clone(), cx);
+                        native_window
+                            .spawn(cx, async move |cx| {
+                                let _ = cx.update(|window, cx| {
+                                    window.dispatch_event(
+                                        gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                                        cx,
+                                    );
+                                    if has_modifiers {
+                                        dispatch_modifiers(window, gpui::Modifiers::none(), cx);
+                                    }
+                                });
+                            })
+                            .detach();
+                    }
+                    InjectedAction::Focus(id) => {
+                        let focus = runtime
+                            .focus_handles
+                            .lock()
+                            .ok()
+                            .and_then(|handles| handles.get(&(key.1, id.clone())).cloned())
+                            .ok_or_else(|| format!("not_focusable: {id}"))?;
+                        focus.focus(native_window, cx);
+                    }
+                    InjectedAction::Blur => native_window.blur(cx),
+                    // The collection scrolls when it next renders.
+                    InjectedAction::Reveal {
+                        collection,
+                        position,
+                    } => {
+                        runtime
+                            .inspector
+                            .request_reveal(key.1, collection, position);
+                        view.update(cx, |_root, cx| cx.notify());
+                    }
+                }
+            }
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?
+}
+
 #[cfg(feature = "real-gpui")]
 fn close_gpui_window(
     windows: &mut HashMap<WindowKey, ManagedWindow>,
@@ -829,6 +1172,7 @@ fn close_gpui_window(
         .remove(&key)
         .ok_or_else(|| "unknown_window".to_string())?;
     let runtime = window.runtime.clone();
+    clear_window_state(&runtime, key.1);
     close_managed_window(window, cx)?;
     push_event(&runtime, NativeEvent::WindowClosed { window_id: key.1 })
         .map_err(|_error| "runtime_lock_failed".to_string())
@@ -864,13 +1208,10 @@ fn open_gpui_window(
     window_state: SharedWindow,
     runtime: SharedRuntime,
     cx: &mut gpui::App,
-) -> Result<
-    (
-        gpui::WindowHandle<NativeWindowRoot>,
-        gpui::Entity<ElixirRoot>,
-    ),
-    String,
-> {
+) -> (
+    gpui::Task<gpui::Result<gpui::WindowHandle<NativeWindowRoot>>>,
+    gpui::Entity<ElixirRoot>,
+) {
     use gpui::{
         px, size, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowDecorations,
         WindowOptions,
@@ -907,32 +1248,30 @@ fn open_gpui_window(
     let view = cx.new(|_cx| ElixirRoot::new(window_state, runtime.clone(), window_id, focus, blur));
     let view_for_root = view.clone();
 
-    let handle = cx
-        .open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                is_resizable: resizable,
-                window_min_size,
-                titlebar,
-                app_owns_titlebar_drag: content_chrome,
-                window_decorations,
-                ..Default::default()
-            },
-            |native_window, cx| {
-                native_window.set_window_title(&title);
-                if close_request {
-                    let runtime = runtime.clone();
-                    native_window.on_window_should_close(cx, move |_window, _cx| {
-                        let _ = push_event(&runtime, NativeEvent::WindowCloseRequest { window_id });
-                        false
-                    });
-                }
-                native_window_root(view_for_root.clone(), native_window, cx)
-            },
-        )
-        .map_err(|error| error.to_string())?;
+    let task = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            is_resizable: resizable,
+            window_min_size,
+            titlebar,
+            app_owns_titlebar_drag: content_chrome,
+            window_decorations,
+            ..Default::default()
+        },
+        move |native_window, cx| {
+            native_window.set_window_title(&title);
+            if close_request {
+                let runtime = runtime.clone();
+                native_window.on_window_should_close(cx, move |_window, _cx| {
+                    let _ = push_event(&runtime, NativeEvent::WindowCloseRequest { window_id });
+                    false
+                });
+            }
+            native_window_root(view_for_root.clone(), native_window, cx)
+        },
+    );
 
-    Ok((handle, view))
+    (task, view)
 }
 
 #[cfg(feature = "components")]
