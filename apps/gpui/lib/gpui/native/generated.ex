@@ -38,6 +38,10 @@ defmodule GPUI.Native.Generated do
         :erlang.nif_error(:nif_not_loaded)
       end
 
+      def start_headless_runtime do
+        :erlang.nif_error(:nif_not_loaded)
+      end
+
       def stop_runtime(_runtime) do
         :erlang.nif_error(:nif_not_loaded)
       end
@@ -67,6 +71,22 @@ defmodule GPUI.Native.Generated do
       end
 
       def set_theme(_runtime, _mode) do
+        :erlang.nif_error(:nif_not_loaded)
+      end
+
+      def inspect_layout(_runtime, _window_id) do
+        :erlang.nif_error(:nif_not_loaded)
+      end
+
+      def draw_window(_runtime, _window_id) do
+        :erlang.nif_error(:nif_not_loaded)
+      end
+
+      def inject_input(_runtime, _window_id, _names, _numbers, _modifiers) do
+        :erlang.nif_error(:nif_not_loaded)
+      end
+
+      def capture_window(_runtime, _window_id, _rect) do
         :erlang.nif_error(:nif_not_loaded)
       end
 

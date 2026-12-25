@@ -1,10 +1,14 @@
 use zed_gpui as gpui;
 
+/// Keys a control handles while it or anything inside it has the focus.
+pub type KeyDownHandler = Box<dyn Fn(&gpui::KeyDownEvent, &mut gpui::Window, &mut gpui::App)>;
+
 pub struct RenderedControl {
     pub element: gpui::AnyElement,
     pub test_id: String,
     pub primary_focus: Option<gpui::FocusHandle>,
     pub accessibility: Accessibility,
+    pub key_down: Option<KeyDownHandler>,
 }
 
 #[derive(Clone, Debug)]

@@ -24,11 +24,38 @@ pub(crate) fn render_dialog(
     };
     use gpui_component::WindowExt;
 
+    let inspecting = context.runtime.inspector.enabled();
+    let tree_index = context.current_tree_index();
+    let trigger_at = if inspecting {
+        super::slot_position(tree_index, &node.children, |child| {
+            matches!(child, crate::ElementNode::DialogTriggerComponent(_))
+        })
+    } else {
+        0
+    };
+    let content_at = if inspecting {
+        super::slot_position(tree_index, &node.children, |child| {
+            matches!(child, crate::ElementNode::DialogContentComponent(_))
+        })
+    } else {
+        0
+    };
     let (trigger, content) = match dialog_slots(node.children) {
         Some(slots) => slots,
         None => return invalid_slots(),
     };
     let content_tree = dialog_content_tree(content);
+    let dialog_config = DialogConfig {
+        title: node.title.clone(),
+        width: node.width.clamp(1.0, 4096.0) as f32,
+        overlay: node.overlay,
+        closable: node.closable,
+        keyboard: node.keyboard,
+        close_button: node.close_button,
+        style: node.style.clone(),
+        id: node.id.clone(),
+        tree_index,
+    };
 
     if context.components.dialog_mut(&node.id).is_none() {
         let content_state = Arc::new(crate::WindowState::new(content_tree.clone(), Vec::new()));
@@ -42,15 +69,7 @@ pub(crate) fn render_dialog(
         let trigger_present = Arc::new(Mutex::new(trigger.is_some()));
         let trigger_focus = context.cx.focus_handle();
         let content_focus = context.cx.focus_handle();
-        let config = Arc::new(Mutex::new(DialogConfig {
-            title: node.title.clone(),
-            width: node.width.clamp(1.0, 4096.0) as f32,
-            overlay: node.overlay,
-            closable: node.closable,
-            keyboard: node.keyboard,
-            close_button: node.close_button,
-            style: node.style.clone(),
-        }));
+        let config = Arc::new(Mutex::new(dialog_config.clone()));
         let key_runtime = context.runtime.clone();
         let key_binding = binding.clone();
         let key_effective_open = effective_open.clone();
@@ -93,6 +112,7 @@ pub(crate) fn render_dialog(
         let content_state_for_view = content_state.clone();
         let content_runtime = context.runtime.clone();
         let content_focus_for_view = content_focus.clone();
+        let config_for_view = config.clone();
         let content_view = context.cx.new(move |_cx| {
             crate::ElixirRoot::new_dialog(
                 content_state_for_view,
@@ -100,6 +120,7 @@ pub(crate) fn render_dialog(
                 window_id,
                 content_focus_for_view,
                 key_handler,
+                config_for_view,
             )
         });
         context.components.insert_dialog(
@@ -125,9 +146,11 @@ pub(crate) fn render_dialog(
         .components
         .dialog_mut(&node.id)
         .expect("component dialog should exist");
-    if let Ok(mut tree) = dialog.content_state.tree.lock() {
-        *tree = content_tree;
-    }
+    dialog.content_state.set_tree(
+        content_tree,
+        crate::inspect::current_generation(),
+        content_at,
+    );
     if let Ok(mut keyboard) = dialog.keyboard.lock() {
         *keyboard = node.keyboard;
     }
@@ -135,15 +158,7 @@ pub(crate) fn render_dialog(
         *trigger_present = trigger.is_some();
     }
     if let Ok(mut config) = dialog.config.lock() {
-        *config = DialogConfig {
-            title: node.title.clone(),
-            width: node.width.clamp(1.0, 4096.0) as f32,
-            overlay: node.overlay,
-            closable: node.closable,
-            keyboard: node.keyboard,
-            close_button: node.close_button,
-            style: node.style.clone(),
-        };
+        *config = dialog_config;
     }
     let force_open = dialog
         .overlay
@@ -207,6 +222,8 @@ pub(crate) fn render_dialog(
                         keyboard: true,
                         close_button: true,
                         style: crate::StyleAttrs::default(),
+                        id: String::new(),
+                        tree_index: 0,
                     });
                 let dialog = super::super::apply_component_styles(dialog, config.style)
                     .width(gpui::px(config.width))
@@ -301,7 +318,12 @@ pub(crate) fn render_dialog(
                     );
                     cx.stop_propagation();
                 })
-                .child(render_dialog_trigger(trigger, context)),
+                .child({
+                    if inspecting {
+                        context.enter_tree(trigger_at);
+                    }
+                    render_dialog_trigger(trigger, context)
+                }),
         );
     }
 

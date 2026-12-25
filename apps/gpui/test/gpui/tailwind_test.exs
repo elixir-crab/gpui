@@ -1,6 +1,22 @@
 defmodule GPUI.TailwindTest do
   use ExUnit.Case, async: false
 
+  setup_all do
+    original = :ets.whereis(GPUI.Tailwind.Cache)
+
+    if original != :undefined,
+      do: :ets.rename(original, __MODULE__.SavedCache)
+
+    on_exit(fn ->
+      reset_cache()
+
+      if original != :undefined and :ets.info(original) != :undefined,
+        do: :ets.rename(original, GPUI.Tailwind.Cache)
+    end)
+
+    :ok
+  end
+
   setup do
     previous = Application.get_env(:gpui, :unknown_classes)
     Application.put_env(:gpui, :unknown_classes, :keep)
@@ -281,5 +297,122 @@ defmodule GPUI.TailwindTest do
              style: [display: :flex],
              unknown: ["hover:bg-blue-500", "w-[calc(100%-1rem)]", "mx-auto"]
            } = GPUI.Tailwind.normalize("flex hover:bg-blue-500 w-[calc(100%-1rem)] mx-auto")
+  end
+
+  test "class cache outlives normal and abnormal exits of its initial caller" do
+    for exit_reason <- [:normal, :caller_crashed] do
+      assert_cache_survives_initial_caller_exit(exit_reason)
+    end
+  end
+
+  test "concurrent initializers share one cache owner without crashing or stranding waiters" do
+    for round <- 1..3 do
+      run_concurrent_cache_init_round(round, 16)
+    end
+  end
+
+  defp assert_cache_survives_initial_caller_exit(exit_reason) do
+    reset_cache()
+
+    unknown_class = "cache-owner-#{exit_reason}-#{System.unique_integer([:positive])}"
+    classes = "flex items-center #{unknown_class}"
+    expected = %{style: [display: :flex, align_items: :center], unknown: [unknown_class]}
+
+    {caller, caller_ref} =
+      spawn_monitor(fn ->
+        assert GPUI.Tailwind.normalize(classes) == expected
+        if exit_reason != :normal, do: exit(exit_reason)
+      end)
+
+    assert_receive {:DOWN, ^caller_ref, :process, ^caller, ^exit_reason}, 1_000
+
+    owner = assert_detached_cache_owner()
+    assert owner != caller
+
+    assert [{^classes, ^expected}] = :ets.lookup(GPUI.Tailwind.Cache, classes)
+    assert GPUI.Tailwind.normalize(classes) == expected
+  end
+
+  defp run_concurrent_cache_init_round(round, worker_count) do
+    reset_cache()
+
+    ready_ref = make_ref()
+    go_ref = make_ref()
+    done_ref = make_ref()
+    refs = {ready_ref, go_ref, done_ref}
+    unique = System.unique_integer([:positive])
+    workers = Enum.map(1..worker_count, &spawn_cache_worker(&1, round, unique, self(), refs))
+
+    for %{pid: pid} <- workers do
+      assert_receive {^ready_ref, ^pid}, 1_000
+    end
+
+    for %{pid: pid} <- workers do
+      send(pid, {go_ref, :go})
+    end
+
+    for %{index: index, pid: pid, monitor_ref: monitor_ref, expected: expected} <- workers do
+      assert_receive {^done_ref, ^index, ^expected}, 1_000
+      assert_receive {:DOWN, ^monitor_ref, :process, ^pid, :normal}, 1_000
+    end
+
+    owner = assert_detached_cache_owner()
+    refute Enum.any?(workers, &(&1.pid == owner))
+
+    for %{classes: classes, expected: expected} <- workers do
+      assert [{^classes, ^expected}] = :ets.lookup(GPUI.Tailwind.Cache, classes)
+    end
+  end
+
+  defp spawn_cache_worker(index, round, unique, parent, {ready_ref, go_ref, done_ref}) do
+    unknown_class = "concurrent-#{round}-#{index}-#{unique}"
+    classes = "flex px-2 #{unknown_class}"
+    expected = %{style: [display: :flex, padding_x: {:px, 8.0}], unknown: [unknown_class]}
+
+    {pid, monitor_ref} =
+      spawn_monitor(fn ->
+        send(parent, {ready_ref, self()})
+
+        receive do
+          {^go_ref, :go} -> :ok
+        end
+
+        result = GPUI.Tailwind.normalize(classes)
+        send(parent, {done_ref, index, result})
+      end)
+
+    %{
+      index: index,
+      pid: pid,
+      monitor_ref: monitor_ref,
+      classes: classes,
+      expected: expected
+    }
+  end
+
+  defp assert_detached_cache_owner do
+    table = :ets.whereis(GPUI.Tailwind.Cache)
+    assert is_reference(table)
+
+    owner = :ets.info(table, :owner)
+    assert is_pid(owner)
+    assert Process.alive?(owner)
+    owner
+  end
+
+  defp reset_cache do
+    # The synchronous module parks the pre-existing table; only owners created
+    # by these tests are stopped, never an unrelated caller or runtime.
+    case :ets.info(GPUI.Tailwind.Cache, :owner) do
+      owner when is_pid(owner) ->
+        ref = Process.monitor(owner)
+        Process.exit(owner, :kill)
+        assert_receive {:DOWN, ^ref, :process, ^owner, _reason}, 1_000
+
+      :undefined ->
+        :ok
+    end
+
+    assert :ets.whereis(GPUI.Tailwind.Cache) == :undefined
   end
 end

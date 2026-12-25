@@ -774,10 +774,7 @@ pub(crate) fn decode_image_node<'a>(
 }
 #[cfg(feature = "real-gpui")]
 pub(crate) fn non_empty_string_attr<'a>(term: Term<'a>, attr: Atom) -> Option<String> {
-    match string_attr(term, attr) {
-        Some(value) => if value.is_empty() { None } else { Some(value) }
-        None => None,
-    }
+    string_attr(term, attr).filter(|value| !value.is_empty())
 }
 #[cfg(feature = "real-gpui")]
 pub(crate) fn text_ranges_attr<'a>(

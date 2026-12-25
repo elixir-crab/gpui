@@ -44,6 +44,9 @@ struct TableColumn {
 #[derive(Clone, Debug)]
 struct TableRow {
     id: String,
+    /// The row's tree position, and its cells' (`crate::element::child_positions`).
+    index: usize,
+    cell_indexes: Vec<usize>,
     disabled: bool,
     style: crate::StyleAttrs,
     cells: Vec<ElementNode>,
@@ -67,6 +70,8 @@ struct VisibleTable {
     selected_background: gpui::Hsla,
     selected_foreground: gpui::Hsla,
     border: gpui::Hsla,
+    /// The layer and tree generation the table was rendered in (`crate::inspect::in_layer`).
+    layer: (u64, u64),
 }
 
 #[cfg(feature = "components")]
@@ -92,9 +97,16 @@ pub(crate) fn render(
         ActiveTheme,
     };
 
+    // The rows render when they come into view, numbered from where they stand.
+    let inspecting = context.runtime.inspector.enabled();
+    let tree_index = context.current_tree_index();
+    let positions = inspecting.then(|| crate::element::child_positions(tree_index, &node.children));
     let mut columns = Vec::new();
     let mut rows = Vec::new();
-    for child in node.children {
+    for (position, child) in node.children.into_iter().enumerate() {
+        let index = positions
+            .as_ref()
+            .map_or(0, |positions| positions[position]);
         match child {
             ElementNode::TableColumnComponent(column) => columns.push(TableColumn {
                 id: column.id,
@@ -106,6 +118,12 @@ pub(crate) fn render(
             }),
             ElementNode::TableRowComponent(row) => rows.push(TableRow {
                 id: row.id,
+                index,
+                cell_indexes: if inspecting {
+                    crate::element::child_positions(index, &row.children)
+                } else {
+                    Vec::new()
+                },
                 disabled: row.disabled,
                 style: row.style,
                 cells: row.children,
@@ -160,6 +178,13 @@ pub(crate) fn render(
     component
         .collection
         .reconcile_reveal(reveal, node.reveal_strategy.as_deref());
+    component.collection.reveal_requested(
+        &context.runtime,
+        context.window_id,
+        &node.id,
+        offset,
+        rows.len(),
+    );
     component
         .collection
         .reset_range_without_event(node.range.as_deref());
@@ -187,10 +212,28 @@ pub(crate) fn render(
         selected_background: gpui::rgb(0x1D4ED8).into(),
         selected_foreground: gpui::white(),
         border: theme.border,
+        layer: (
+            crate::inspect::current_layer(),
+            crate::inspect::current_generation(),
+        ),
     };
     let processor = context.cx.processor(move |root, range, window, cx| {
-        render_visible_rows(root, &visible, range, window, cx)
+        let (layer, generation) = visible.layer;
+        crate::inspect::in_layer(layer, generation, || {
+            render_visible_rows(root, &visible, range, window, cx)
+        })
     });
+    let observer = crate::element::collection_observer(
+        tree_index,
+        &node.id,
+        "ui_data_table",
+        crate::inspect::InspectScroll::Grid {
+            rows: vertical_scroll.0.borrow().base_handle.clone(),
+            columns: horizontal_scroll.clone(),
+        },
+        Some(focus_handle.clone()),
+        context,
+    );
 
     let header = render_header(
         &columns,
@@ -264,6 +307,7 @@ pub(crate) fn render(
         .aria_label(node.label.unwrap_or_else(|| "Data table".to_string()))
         .aria_row_count(total_count.saturating_add(1))
         .aria_column_count(columns.len())
+        .children(observer)
         .track_focus(&focus_handle.tab_stop(!disabled))
         .on_key_down(move |event, window, cx| {
             if disabled || key_rows.is_empty() || key_columns.is_empty() {
@@ -450,6 +494,14 @@ fn render_visible_rows(
         let selected = table.selected.as_deref() == Some(row.id.as_str());
         let row_id = row.id.clone();
         let row_disabled = row.disabled;
+        let row_observer = crate::element::item_observer(
+            row.index,
+            &row.id,
+            "ui_table_row",
+            !row_disabled,
+            &runtime,
+            window_id,
+        );
         let mut row_element = apply_generated_render_styles(gpui::div(), row.style)
             .id(format!(
                 "gpui-elixir-table-row-{window_id}-{}-{row_id}",
@@ -462,7 +514,8 @@ fn render_visible_rows(
             .aria_row_index(index.saturating_add(2))
             .aria_selected(selected)
             .border_b_1()
-            .border_color(table.border);
+            .border_color(table.border)
+            .children(row_observer);
         if selected {
             row_element = row_element
                 .bg(table.selected_background)
@@ -471,26 +524,7 @@ fn render_visible_rows(
         }
 
         for (column_index, (column, cell)) in table.columns.iter().zip(row.cells).enumerate() {
-            let cell_child = {
-                let mut cell_context = ElementRenderContext {
-                    runtime: runtime.clone(),
-                    window_id,
-                    next_element_id: 0,
-                    id_namespace: format!("table-{}-{}-{}", table.id, row_id, column.id),
-                    active_input_ids: &mut active_input_ids,
-                    input_entities: &mut component.collection.input_entities,
-                    components: &mut component.collection.components,
-                    window,
-                    cx,
-                };
-                cell.render(&mut cell_context)
-            };
-            let runtime = runtime.clone();
-            let change_event = table.change_event.clone();
-            let cell_change_event = table.cell_change_event.clone();
-            let event_row = row_id.clone();
-            let event_column = column.id.clone();
-            let focus = component.collection.focus_handle.clone();
+            let cell_index = row.cell_indexes.get(column_index).copied().unwrap_or(0);
             let cell_element = align_cell(
                 gpui::div()
                     .w(gpui::px(column.width))
@@ -500,14 +534,39 @@ fn render_visible_rows(
                     .px_3(),
                 &column.align,
             );
+            let cell_element = {
+                let mut cell_context = ElementRenderContext {
+                    runtime: runtime.clone(),
+                    window_id,
+                    next_element_id: 0,
+                    tree_index: cell_index,
+                    id_namespace: format!("table-{}-{}-{}", table.id, row_id, column.id),
+                    active_input_ids: &mut active_input_ids,
+                    input_entities: &mut component.collection.input_entities,
+                    components: &mut component.collection.components,
+                    window,
+                    cx,
+                };
+                crate::element::render_inspected_children(
+                    cell_element,
+                    0,
+                    vec![cell],
+                    &mut cell_context,
+                )
+            };
+            let runtime = runtime.clone();
+            let change_event = table.change_event.clone();
+            let cell_change_event = table.cell_change_event.clone();
+            let event_row = row_id.clone();
+            let event_column = column.id.clone();
+            let focus = component.collection.focus_handle.clone();
             let mut cell_element = cell_element
                 .id(format!(
                     "gpui-elixir-table-cell-{window_id}-{}-{row_id}-{}",
                     table.id, column.id
                 ))
                 .role(Role::GridCell)
-                .aria_column_index(column_index.saturating_add(1))
-                .child(cell_child);
+                .aria_column_index(column_index.saturating_add(1));
             if !row_disabled {
                 cell_element = cell_element
                     .cursor(gpui::CursorStyle::PointingHand)

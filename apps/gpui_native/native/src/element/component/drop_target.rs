@@ -62,6 +62,20 @@ pub(crate) fn render(
     use crate::element::apply_generated_render_styles;
     use gpui::{InteractiveElement, IntoElement, ParentElement};
 
+    let tree_index = context.current_tree_index();
+    // Recorded before its children, as a container is: they are drawn over it.
+    let observer = context.runtime.inspector.enabled().then(|| {
+        crate::inspect::element_observer(
+            crate::inspect::InspectMeta {
+                id: Some(node.id.clone()),
+                features: vec!["file_drop".to_string()],
+                ..crate::inspect::InspectMeta::leaf(tree_index, "ui_drop_target", None, None)
+            },
+            context.runtime.clone(),
+            context.window_id,
+        )
+    });
+
     if context.components.drop_target_mut(&node.id).is_none() {
         let component = ComponentDropTarget::new(&node, context);
         context.components.insert_drop_target(&node.id, component);
@@ -75,11 +89,10 @@ pub(crate) fn render(
     let drop_session = component.session.clone();
     let exit_session = component.session.clone();
 
-    let children = node
-        .children
-        .into_iter()
-        .map(|child| child.render(context))
-        .collect::<Vec<_>>();
+    let offset = usize::from(observer.is_some());
+    let element = apply_generated_render_styles(gpui::div(), node.style).children(observer);
+    let element =
+        crate::element::render_inspected_children(element, offset, node.children, context);
     let move_runtime = context.runtime.clone();
     let drop_runtime = context.runtime.clone();
     let exit_runtime = context.runtime.clone();
@@ -93,9 +106,8 @@ pub(crate) fn render(
     let exit_event = node.drag_leave.clone();
     let drop_event = node.drop.clone();
 
-    apply_generated_render_styles(gpui::div(), node.style)
+    element
         .id(node.id)
-        .children(children)
         .child(gpui::canvas(
             |_bounds, _window, _cx| (),
             move |_bounds, (), window, _cx| {
@@ -335,7 +347,9 @@ mod tests {
             paths: gpui::ExternalPaths(smallvec![PathBuf::from("/display/a")]),
         });
 
-        *state.tree.lock().unwrap() = crate::ElementNode::empty_root();
+        state
+            .replace_tree(crate::ElementNode::empty_root())
+            .unwrap();
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.simulate_event(FileDropEvent::Submit {
             position: point(px(20.0), px(20.0)),
@@ -371,7 +385,7 @@ mod tests {
             paths: gpui::ExternalPaths(smallvec![PathBuf::from("/display/a")]),
         });
 
-        *state.tree.lock().unwrap() = drop_target_tree();
+        state.replace_tree(drop_target_tree()).unwrap();
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.simulate_event(FileDropEvent::Pending {
             position: point(px(30.0), px(25.0)),

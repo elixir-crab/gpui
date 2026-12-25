@@ -15,8 +15,10 @@ defmodule GPUI.Codegen.Native.Event.Contract do
       {:Copy, "components", named, :encode_named_event, [:env, atom(:copy), :window_id, :event]},
       {:Click, nil, named, :encode_named_event, [:env, atom(:click), :window_id, :event]},
       {:Command, nil, named, :encode_named_event, [:env, atom(:command), :window_id, :event]},
-      {:Input, nil, [kind: quote(do: InputKind.t())] ++ named ++ [value: value],
-       :encode_input_event, [:env, A.ref(:kind), :window_id, :event, :value]}
+      {:Input, nil,
+       [kind: quote(do: InputKind.t())] ++
+         named ++ [value: value, masked: quote(do: boolean())], :encode_input_event,
+       [:env, A.ref(:kind), :window_id, :event, :value, :masked]}
     ] ++
       revisioned(named) ++
       [

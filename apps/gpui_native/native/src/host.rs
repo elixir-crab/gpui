@@ -13,9 +13,10 @@ type StartupReply = std_mpsc::SyncSender<Result<(), &'static str>>;
 pub(crate) fn start(
     commands: mpsc::UnboundedReceiver<WindowCommand>,
     command_tx: mpsc::UnboundedSender<WindowCommand>,
+    headless: bool,
 ) -> Result<(), &'static str> {
     let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
-    platform::start(commands, command_tx, ready_tx)?;
+    platform::start(commands, command_tx, ready_tx, headless)?;
 
     match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
         Ok(result) => result,
@@ -28,9 +29,10 @@ fn run(
     commands: mpsc::UnboundedReceiver<WindowCommand>,
     command_tx: mpsc::UnboundedSender<WindowCommand>,
     ready: StartupReply,
+    headless: bool,
 ) {
     let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-        crate::run_gpui(commands, command_tx, ready)
+        crate::run_gpui(commands, command_tx, ready, headless)
     }));
 }
 
@@ -43,6 +45,7 @@ mod platform {
         commands: mpsc::UnboundedReceiver<WindowCommand>,
         command_tx: mpsc::UnboundedSender<WindowCommand>,
         ready: StartupReply,
+        headless: bool,
     }
 
     type MainThreadEntry = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
@@ -68,11 +71,13 @@ mod platform {
         commands: mpsc::UnboundedReceiver<WindowCommand>,
         command_tx: mpsc::UnboundedSender<WindowCommand>,
         ready: StartupReply,
+        headless: bool,
     ) -> Result<(), &'static str> {
         let startup = Box::new(Startup {
             commands,
             command_tx,
             ready,
+            headless,
         });
         let argument = Box::into_raw(startup).cast::<c_void>();
         let mut tid = ptr::null_mut();
@@ -99,7 +104,12 @@ mod platform {
 
     unsafe extern "C" fn main_thread_entry(argument: *mut c_void) -> *mut c_void {
         let startup = unsafe { Box::from_raw(argument.cast::<Startup>()) };
-        super::run(startup.commands, startup.command_tx, startup.ready);
+        super::run(
+            startup.commands,
+            startup.command_tx,
+            startup.ready,
+            startup.headless,
+        );
         ptr::null_mut()
     }
 }
@@ -112,10 +122,11 @@ mod platform {
         commands: mpsc::UnboundedReceiver<WindowCommand>,
         command_tx: mpsc::UnboundedSender<WindowCommand>,
         ready: StartupReply,
+        headless: bool,
     ) -> Result<(), &'static str> {
         std::thread::Builder::new()
             .name("gpui-application".to_string())
-            .spawn(move || super::run(commands, command_tx, ready))
+            .spawn(move || super::run(commands, command_tx, ready, headless))
             .map(|_thread| ())
             .map_err(|_error| "gpui_host_start_failed")
     }

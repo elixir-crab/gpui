@@ -24,7 +24,7 @@ defmodule GPUI.Maintainer.Paths do
   def root, do: @root
 
   @spec app(atom()) :: Path.t()
-  def app(name) when name in [:gpui, :gpui_components, :gpui_native],
+  def app(name) when name in [:gpui, :gpui_components, :gpui_native, :gpui_dev],
     do: Path.join([@root, "apps", Atom.to_string(name)])
 
   @spec support(String.t()) :: Path.t()

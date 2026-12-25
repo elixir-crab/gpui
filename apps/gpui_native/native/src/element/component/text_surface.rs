@@ -39,7 +39,7 @@ impl std::fmt::Debug for TextSurfaceNode {
 #[cfg(feature = "components")]
 #[derive(Clone)]
 struct SelectionSync {
-    state: gpui::Entity<gpui_component::input::InputState>,
+    state: gpui::Entity<gpui_component::input::TextareaState>,
     buffer: rustler::ResourceArc<crate::TextBufferResource>,
     runtime: crate::SharedRuntime,
     window_id: u64,
@@ -99,7 +99,7 @@ type RangeGeometryKey = (u64, u64, u64, u64, i32, i32, i32, i32);
 
 #[cfg(feature = "components")]
 pub(crate) struct ComponentTextSurface {
-    pub(crate) state: gpui::Entity<gpui_component::input::InputState>,
+    pub(crate) state: gpui::Entity<gpui_component::input::TextareaState>,
     pub(crate) revision: u64,
     pub(crate) event_revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) transaction_event: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -122,7 +122,6 @@ pub(crate) struct ComponentTextSurface {
     pub(crate) focus_request: u64,
     pub(crate) text: String,
     pub(crate) selected_range: std::ops::Range<usize>,
-    pub(crate) style_runs: gpui_component::input::TextDecorationCollection,
     pub(crate) _subscription: gpui::Subscription,
 }
 
@@ -148,7 +147,7 @@ pub(crate) fn render(
 ) -> gpui::AnyElement {
     use gpui::prelude::FluentBuilder;
     use gpui::{AppContext, Focusable, InteractiveElement, IntoElement, ParentElement, Styled};
-    use gpui_component::input::{Input, InputEvent, InputState, TabSize};
+    use gpui_component::input::{InputEvent, TabSize, Textarea, TextareaState};
 
     if context.components.text_surface_mut(&node.id).is_none() {
         let snapshot = match node.buffer.snapshot() {
@@ -158,29 +157,21 @@ pub(crate) fn render(
         let surface_id = node.id.clone();
         let event_surface_id = surface_id.clone();
         let state = context.cx.new(|cx| {
-            if node.auto_grow {
-                InputState::new(context.window, cx)
-                    .auto_grow(node.min_lines as usize, node.max_lines as usize)
-                    .soft_wrap(node.soft_wrap)
-                    .submit_on_enter(node.submit_policy == "submit")
-                    .show_whitespaces(node.show_whitespaces)
-                    .tab_size(TabSize {
-                        tab_size: node.tab_size as usize,
-                        hard_tabs: node.hard_tabs,
-                    })
-                    .default_value(snapshot.text.clone())
+            let state = TextareaState::new(context.window, cx);
+            let state = if node.auto_grow {
+                state.auto_grow(node.min_lines as usize, node.max_lines as usize)
             } else {
-                InputState::new(context.window, cx)
-                    .multi_line(true)
-                    .soft_wrap(node.soft_wrap)
-                    .submit_on_enter(node.submit_policy == "submit")
-                    .show_whitespaces(node.show_whitespaces)
-                    .tab_size(TabSize {
-                        tab_size: node.tab_size as usize,
-                        hard_tabs: node.hard_tabs,
-                    })
-                    .default_value(snapshot.text.clone())
-            }
+                state
+            };
+            state
+                .soft_wrap(node.soft_wrap)
+                .submit_on_enter(node.submit_policy == "submit")
+                .show_whitespaces(node.show_whitespaces)
+                .tab_size(TabSize {
+                    tab_size: node.tab_size as usize,
+                    hard_tabs: node.hard_tabs,
+                })
+                .default_value(snapshot.text.clone())
         });
         let transaction_event =
             std::sync::Arc::new(std::sync::Mutex::new(node.transaction.clone()));
@@ -206,9 +197,6 @@ pub(crate) fn render(
             .unwrap_or(0..0);
         state.update(context.cx, |state, cx| {
             state.set_selected_range(selected_range.clone(), cx)
-        });
-        let style_runs = state.update(context.cx, |state, cx| {
-            state.create_decorations_collection(Vec::new(), cx)
         });
         let subscription = context.cx.subscribe_in(
             &state,
@@ -274,6 +262,7 @@ pub(crate) fn render(
                                 window_id,
                                 event,
                                 value: Some(crate::EventValue::String(value)),
+                                masked: false,
                             },
                         );
                     }
@@ -307,7 +296,6 @@ pub(crate) fn render(
                 focus_request: 0,
                 text: snapshot.text,
                 selected_range,
-                style_runs,
                 _subscription: subscription,
             },
         );
@@ -331,12 +319,16 @@ pub(crate) fn render(
     surface.range_geometry_event = node.range_geometry_change.clone();
     surface.hit_test_event = node.hit_test.clone();
     surface.update_focus_events(node.focus.clone(), node.blur.clone());
-    surface.style_runs.set(
-        shaping_decorations(&surface.text, &node.style_runs),
-        context.cx,
-    );
 
     let focus_handle = surface.state_focus_handle(context.cx);
+    if context.runtime.inspector.enabled() {
+        if let Ok(mut handles) = context.runtime.focus_handles.lock() {
+            handles.insert(
+                (context.window_id, surface_id.clone()),
+                focus_handle.clone(),
+            );
+        }
+    }
     if node.focus.is_some() || node.blur.is_some() {
         let key = (context.window_id, surface_id.clone());
         if let Ok(mut bindings) = context.runtime.focus_bindings.lock() {
@@ -449,9 +441,11 @@ pub(crate) fn render(
         context.cx,
     );
 
+    let style_runs = shaping_decorations(&surface.text, &node.style_runs);
     surface.state.update(context.cx, |state, cx| {
         state.set_soft_wrap(node.soft_wrap, context.window, cx);
         state.set_show_whitespaces(node.show_whitespaces, context.window, cx);
+        state.set_decorations(style_runs, cx);
     });
     let request_focus = surface.focus_request != node.focus_request;
     surface.focus_request = node.focus_request;
@@ -483,11 +477,10 @@ pub(crate) fn render(
     let hit_text = surface.text.clone();
     let hit_window_id = context.window_id;
 
-    let input = Input::new(&surface.state)
+    let input = Textarea::new(&surface.state)
         .disabled(node.disabled)
         .appearance(false)
         .bordered(false)
-        .focus_bordered(false)
         .when(!node.auto_grow, |input| input.h_full())
         .w_full();
     let projection_labels = projection_labels(
@@ -647,7 +640,7 @@ fn paint_projection_text(
 
 #[cfg(feature = "components")]
 fn block_labels(
-    state: &gpui::Entity<gpui_component::input::InputState>,
+    state: &gpui::Entity<gpui_component::input::TextareaState>,
     text: &str,
     projections: &[crate::TextBlockProjectionNode],
     cx: &gpui::App,
@@ -694,7 +687,7 @@ fn block_labels(
 
 #[cfg(feature = "components")]
 fn projection_labels(
-    state: &gpui::Entity<gpui_component::input::InputState>,
+    state: &gpui::Entity<gpui_component::input::TextareaState>,
     text: &str,
     projections: &[crate::TextInlineProjectionNode],
     cx: &gpui::App,
@@ -728,7 +721,7 @@ enum UnderlineKind {
 
 #[cfg(feature = "components")]
 fn decoration_quads(
-    state: &gpui::Entity<gpui_component::input::InputState>,
+    state: &gpui::Entity<gpui_component::input::TextareaState>,
     text: &str,
     decorations: &[crate::TextDecorationNode],
     cx: &gpui::App,
