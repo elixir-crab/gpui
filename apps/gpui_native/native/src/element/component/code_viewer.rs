@@ -259,7 +259,7 @@ pub(crate) fn render(
                 return;
             }
             let key = event.keystroke.key.as_str();
-            if key == "c" && event.keystroke.modifiers.secondary() {
+            if key == "c" && event.keystroke.modifiers.secondary(cx) {
                 if let Some(position) = selected_position {
                     use gpui::ClipboardItem;
                     cx.write_to_clipboard(ClipboardItem::new_string(

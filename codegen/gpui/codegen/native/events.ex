@@ -283,9 +283,10 @@ defmodule GPUI.Codegen.Native.Events do
           R.ref(input_kind()),
           R.u64(),
           String.t(),
-          R.option(event_value())
+          R.option(event_value()),
+          boolean()
         ) :: R.nif_result(Term.t(R.lifetime(:a)))
-  defrust encode_input_event(env, kind, window_id, event, value) do
+  defrust encode_input_event(env, kind, window_id, event, value, masked) do
     entries = [
       {Atoms.type_atom(), kind.atom().to_term(env)},
       {Atoms.window_id(), window_id.encode(env)},
@@ -298,6 +299,13 @@ defmodule GPUI.Codegen.Native.Events do
         {:some, value} -> append_event_value(entries, env, value)
       end
 
+    entries =
+      if masked do
+        append_masked_flag(entries, env, masked)
+      else
+        entries
+      end
+
     encode_event_map(env, entries)
   end
 
@@ -308,6 +316,16 @@ defmodule GPUI.Codegen.Native.Events do
         ) :: R.vec({Atom.t(), Term.t(R.lifetime(:a))})
   defrustp append_event_value(entries, env, value) do
     entries.push({Atoms.value(), value.encode(env)})
+    entries
+  end
+
+  @spec append_masked_flag(
+          R.vec({Atom.t(), Term.t(R.lifetime(:a))}),
+          Env.t(R.lifetime(:a)),
+          boolean()
+        ) :: R.vec({Atom.t(), Term.t(R.lifetime(:a))})
+  defrustp append_masked_flag(entries, env, masked) do
+    entries.push({Atoms.masked(), masked.encode(env)})
     entries
   end
 
@@ -415,6 +433,7 @@ defmodule GPUI.Codegen.Native.Events do
       :decode_event_value,
       :encode_input_event,
       :append_event_value,
+      :append_masked_flag,
       :encode_named_event,
       :encode_window_event,
       :encode_value_event

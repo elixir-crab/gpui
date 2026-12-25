@@ -71,9 +71,15 @@ pub(crate) fn render(
     let window_id = context.window_id;
     let change_event = split.change_event.clone();
     let state = split.state.clone();
-    let children = node.children;
-    let first = children[0].clone().render(context);
-    let second = children[1].clone().render(context);
+    let mut children = node.children.into_iter();
+    let first = crate::element::render_inspected_child(
+        children.next().expect("split has first child"),
+        context,
+    );
+    let second = crate::element::render_inspected_child(
+        children.next().expect("split has second child"),
+        context,
+    );
 
     let first_panel = resizable_panel()
         .size(gpui::px(node.sizes[0] as f32))
@@ -104,6 +110,7 @@ pub(crate) fn render(
                         window_id,
                         event,
                         value: Some(EventValue::Numbers(sizes)),
+                        masked: false,
                     },
                 );
             }

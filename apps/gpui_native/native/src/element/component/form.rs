@@ -5,7 +5,7 @@ use super::{apply_component_styles, component_input_height, constrain_full_size_
 #[cfg(feature = "components")]
 use crate::element::component_registry::{
     filter_options, ComponentCombobox, ComponentInput, ComponentSelect, NativeComboboxDelegate,
-    NativeSelectOption, SharedEvent, SharedQuery,
+    NativeSelectOption, OptionRecorder, SharedEvent, SharedQuery,
 };
 #[cfg(feature = "components")]
 use crate::element::controlled::{ControlledBinding, SharedBinding};
@@ -17,7 +17,10 @@ use crate::{
     gpui, ComboboxComponentNode, ElementRenderContext, InputComponentNode, SelectComponentNode,
 };
 #[cfg(feature = "components")]
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
 #[cfg(feature = "components")]
 #[derive(Debug, PartialEq)]
@@ -123,11 +126,24 @@ pub(crate) fn render_input_component(
         let window_id = context.window_id;
         let event_binding = binding.clone();
         let event_submit = submit_event.clone();
+        let event_value_key = input_value_key(window_id, &context.id_namespace, &node.id);
+        let recorded_value = RecordedValue {
+            runtime: runtime.clone(),
+            key: event_value_key.clone(),
+        };
+        let masked_flag = Arc::new(AtomicBool::new(node.masked));
+        let event_masked = masked_flag.clone();
         let subscription = context.cx.subscribe_in(
             &state,
             context.window,
             move |_root, state, event: &InputEvent, _window, cx| {
                 let value = state.read(cx).value().to_string();
+                let masked = event_masked.load(Ordering::Relaxed);
+                if runtime_for_subscription.inspector.enabled() && !masked {
+                    if let Ok(mut values) = runtime_for_subscription.input_values.lock() {
+                        values.insert(event_value_key.clone(), value.clone());
+                    }
+                }
 
                 match event {
                     InputEvent::Change => {
@@ -145,6 +161,7 @@ pub(crate) fn render_input_component(
                                     window_id,
                                     event,
                                     value: Some(EventValue::String(value)),
+                                    masked,
                                 },
                             );
                             if result.is_err() {
@@ -164,6 +181,7 @@ pub(crate) fn render_input_component(
                                     window_id,
                                     event,
                                     value: Some(EventValue::String(value)),
+                                    masked,
                                 },
                             );
                         }
@@ -205,6 +223,8 @@ pub(crate) fn render_input_component(
                 focus_request: 0,
                 placeholder: node.placeholder.clone().unwrap_or_default(),
                 masked: node.masked,
+                masked_flag,
+                _recorded_value: recorded_value,
                 loading: false,
                 _subscription: subscription,
             },
@@ -240,6 +260,22 @@ pub(crate) fn render_input_component(
             state.set_value(node.value.clone(), context.window, cx)
         });
     }
+    let inspecting = context.runtime.inspector.enabled();
+    if inspecting {
+        let value_key = input_value_key(context.window_id, &context.id_namespace, &node.id);
+        let shown = (!node.masked).then(|| input.state.read(context.cx).value().to_string());
+        if let Ok(mut values) = context.runtime.input_values.lock() {
+            match shown {
+                Some(shown) => {
+                    context.active_input_ids.insert(value_key.clone());
+                    values.insert(value_key, shown);
+                }
+                None => {
+                    values.remove(&value_key);
+                }
+            }
+        }
+    }
 
     let placeholder = node.placeholder.unwrap_or_default();
     if input.placeholder != placeholder {
@@ -250,6 +286,7 @@ pub(crate) fn render_input_component(
     }
     if input.masked != node.masked {
         input.masked = node.masked;
+        input.masked_flag.store(node.masked, Ordering::Relaxed);
         input.state.update(context.cx, |state, cx| {
             state.set_masked(node.masked, context.window, cx)
         });
@@ -266,6 +303,11 @@ pub(crate) fn render_input_component(
         .as_ref()
         .map(|_value| input.state.read(context.cx).value().to_string());
     let focus_handle = input.state.focus_handle(context.cx);
+    if inspecting {
+        if let Ok(mut handles) = context.runtime.focus_handles.lock() {
+            handles.insert((context.window_id, node.id.clone()), focus_handle.clone());
+        }
+    }
     if request_focus && node.focus_request > 0 {
         let requested_focus = focus_handle.clone();
         context.window.defer(context.cx, move |window, cx| {
@@ -311,6 +353,55 @@ pub(crate) fn render_input_component(
         .into_any_element()
 }
 
+/// The `input_values` key of a `UI.input`'s text, rendered in `namespace`.
+#[cfg(feature = "components")]
+pub(crate) fn input_value_key(window_id: u64, namespace: &str, id: &str) -> String {
+    format!("gpui-elixir-input-{window_id}-{namespace}-ui-{id}")
+}
+
+/// A `UI.input`'s entry in `input_values`, kept for `GPUI.Inspector` and removed with the
+/// input. By its exact key: ids may contain `-`, so a prefix can match another's text.
+#[cfg(feature = "components")]
+pub(crate) struct RecordedValue {
+    runtime: crate::SharedRuntime,
+    key: String,
+}
+
+#[cfg(feature = "components")]
+impl Drop for RecordedValue {
+    fn drop(&mut self) {
+        if let Ok(mut values) = self.runtime.input_values.lock() {
+            values.remove(&self.key);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "components"))]
+mod recorded_value_tests {
+    use super::{input_value_key, RecordedValue};
+
+    #[test]
+    fn a_removed_input_takes_only_its_own_text() {
+        let runtime = std::sync::Arc::new(crate::runtime::RuntimeState::new());
+        let key = input_value_key(1, "table-orders", "name");
+        let other = input_value_key(1, "table-orders-archive", "name");
+        {
+            let mut values = runtime.input_values.lock().unwrap();
+            values.insert(key.clone(), "gone".to_string());
+            values.insert(other.clone(), "still typing".to_string());
+        }
+
+        drop(RecordedValue {
+            runtime: runtime.clone(),
+            key: key.clone(),
+        });
+
+        let values = runtime.input_values.lock().unwrap();
+        assert_eq!(values.get(&key), None);
+        assert_eq!(values.get(&other).map(String::as_str), Some("still typing"));
+    }
+}
+
 #[cfg(feature = "components")]
 pub(crate) fn render_select_component(
     node: SelectComponentNode,
@@ -323,6 +414,21 @@ pub(crate) fn render_select_component(
     };
 
     let component_height = component_input_height(node.size.as_deref(), node.style.height);
+    let inspecting = context.runtime.inspector.enabled();
+    let tree_index = context.current_tree_index();
+    let recorder = context
+        .components
+        .select_mut(&node.id)
+        .map(|select| select.recorder.clone())
+        .unwrap_or_else(|| {
+            Arc::new(OptionRecorder::new(
+                context.runtime.clone(),
+                context.window_id,
+            ))
+        });
+    if inspecting {
+        recorder.place(tree_index);
+    }
     let mut accessibility = choice_accessibility(
         node.label.clone(),
         node.value.as_deref(),
@@ -334,7 +440,7 @@ pub(crate) fn render_select_component(
         IndexPath, Sizable,
     };
 
-    let options = native_select_options(&node.options);
+    let options = native_select_options(&node.options, Some(&recorder));
 
     if context.components.select_mut(&node.id).is_none() {
         let selected_index = node.value.as_ref().and_then(|value| {
@@ -377,6 +483,7 @@ pub(crate) fn render_select_component(
                             window_id,
                             event,
                             value: Some(event_value),
+                            masked: false,
                         },
                     );
                     if result.is_err() {
@@ -394,6 +501,7 @@ pub(crate) fn render_select_component(
                 state,
                 binding,
                 options: options.clone(),
+                recorder,
                 _subscription: subscription,
             },
         );
@@ -441,6 +549,11 @@ pub(crate) fn render_select_component(
     accessibility.value =
         selected_choice_label(current_accessibility_value.as_deref(), &node.options);
     let focus_handle = select.state.focus_handle(context.cx);
+    if inspecting {
+        if let Ok(mut handles) = context.runtime.focus_handles.lock() {
+            handles.insert((context.window_id, node.id.clone()), focus_handle.clone());
+        }
+    }
     let mut element = Select::new(&select.state)
         .disabled(node.disabled)
         .cleanable(node.cleanable);
@@ -480,8 +593,8 @@ pub(crate) fn render_combobox_component(
 ) -> gpui::AnyElement {
     use crate::{push_event, EventValue, InputKind, NativeEvent};
     use gpui::{
-        AppContext, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-        Styled,
+        AppContext, Focusable, InteractiveElement, IntoElement, ParentElement,
+        StatefulInteractiveElement, Styled,
     };
 
     let component_height = component_input_height(node.size.as_deref(), node.style.height);
@@ -496,7 +609,7 @@ pub(crate) fn render_combobox_component(
         IndexPath, Sizable,
     };
 
-    let options = native_select_options(&node.options);
+    let options = native_select_options(&node.options, None);
 
     if context.components.combobox_mut(&node.id).is_none() {
         let selected_indices = node
@@ -555,6 +668,7 @@ pub(crate) fn render_combobox_component(
                             window_id,
                             event,
                             value: Some(event_value),
+                            masked: false,
                         },
                     );
                     if result.is_err() {
@@ -646,6 +760,12 @@ pub(crate) fn render_combobox_component(
         .map(|value| value.to_string());
     accessibility.value =
         selected_choice_label(current_accessibility_value.as_deref(), &node.options);
+    if context.runtime.inspector.enabled() {
+        let focus_handle = combobox.state.focus_handle(context.cx);
+        if let Ok(mut handles) = context.runtime.focus_handles.lock() {
+            handles.insert((context.window_id, node.id.clone()), focus_handle);
+        }
+    }
     let mut element = Combobox::new(&combobox.state)
         .disabled(node.disabled || node.loading)
         .cleanable(node.cleanable)
@@ -723,6 +843,7 @@ pub(crate) fn render_input_component(
 ) -> gpui::AnyElement {
     super::super::render_input_primitive(
         element_id,
+        context.current_tree_index(),
         InputNode {
             style: node.style,
             id: Some(node.id),
@@ -798,12 +919,17 @@ mod tests {
 }
 
 #[cfg(feature = "components")]
-fn native_select_options(options: &[SelectOptionNode]) -> Vec<NativeSelectOption> {
+fn native_select_options(
+    options: &[SelectOptionNode],
+    recorder: Option<&Arc<OptionRecorder>>,
+) -> Vec<NativeSelectOption> {
     options
         .iter()
-        .map(|option| NativeSelectOption {
+        .enumerate()
+        .map(|(row, option)| NativeSelectOption {
             label: option.label.clone().into(),
             value: option.value.clone().into(),
+            recorder: recorder.map(|recorder| (row, recorder.clone())),
         })
         .collect()
 }

@@ -82,6 +82,7 @@ defmodule GPUI.MixProject do
         "guides/testing/application-tests.md",
         "guides/testing/native-tests.md",
         "guides/testing/desktop-e2e.md",
+        "guides/testing/inspector.md",
         "guides/testing/coverage-ownership.md",
         "guides/deployment/native-builds.md",
         "guides/internals/platform-support.md",
@@ -155,7 +156,8 @@ defmodule GPUI.MixProject do
           GPUI.Remote.Server,
           GPUI.Remote.Client
         ],
-        Testing: [GPUI.Test, GPUI.Test.UI, GPUI.Test.Display]
+        Testing: [GPUI.Test, GPUI.Test.UI, GPUI.Test.Display],
+        Inspection: [GPUI.Inspector, GPUI.Inspector.Locator, GPUI.Inspector.Screenshot]
       ]
     ]
   end
@@ -222,6 +224,9 @@ defmodule GPUI.MixProject do
       GPUI.Test,
       GPUI.Test.UI,
       GPUI.Test.Display,
+      GPUI.Inspector,
+      GPUI.Inspector.Locator,
+      GPUI.Inspector.Screenshot,
       Mix.Tasks.Gpui.Release.Check
     ]
   end

@@ -153,4 +153,50 @@ mod tests {
 
         assert_eq!(runtime.events.lock().unwrap().len(), 2);
     }
+
+    #[test]
+    fn preserves_masked_flag_on_queued_input_events() {
+        let runtime = std::sync::Arc::new(crate::runtime::RuntimeState::new());
+        push_event(
+            &runtime,
+            NativeEvent::Input {
+                kind: InputKind::Change,
+                window_id: 1,
+                event: "pw_changed".to_string(),
+                value: Some(EventValue::String("hunter2".to_string())),
+                masked: true,
+            },
+        )
+        .unwrap();
+        push_event(
+            &runtime,
+            NativeEvent::Input {
+                kind: InputKind::Submit,
+                window_id: 1,
+                event: "name_submitted".to_string(),
+                value: Some(EventValue::String("Ada".to_string())),
+                masked: false,
+            },
+        )
+        .unwrap();
+
+        let events = runtime.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            NativeEvent::Input {
+                kind: InputKind::Change,
+                masked: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &events[1],
+            NativeEvent::Input {
+                kind: InputKind::Submit,
+                masked: false,
+                ..
+            }
+        ));
+    }
 }

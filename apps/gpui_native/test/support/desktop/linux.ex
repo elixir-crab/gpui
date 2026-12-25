@@ -20,6 +20,39 @@ defmodule GPUI.TestSupport.Desktop.Linux do
     end
   end
 
+  def await_window_closed!(window_id, title, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    wait_for_window_closed!(window_id, title, deadline, timeout_ms)
+  end
+
+  defp wait_for_window_closed!(window_id, title, deadline, timeout_ms) do
+    if window_visible?(window_id, title) do
+      if System.monotonic_time(:millisecond) >= deadline do
+        flunk(
+          "timed out after #{timeout_ms}ms waiting for X11 window #{window_id} (#{inspect(title)}) to leave the visible window list"
+        )
+      end
+
+      Process.sleep(20)
+      wait_for_window_closed!(window_id, title, deadline, timeout_ms)
+    else
+      :ok
+    end
+  end
+
+  defp window_visible?(window_id, title) do
+    with {output, 0} <-
+           System.cmd(
+             "xdotool",
+             ["search", "--onlyvisible", "--name", "^#{title}$"],
+             stderr_to_stdout: true
+           ) do
+      window_id in String.split(output)
+    else
+      _not_found -> false
+    end
+  end
+
   def request_frame!(window_id, x, y),
     do: command!(["mousemove", "--window", window_id, to_string(x), to_string(y)])
 

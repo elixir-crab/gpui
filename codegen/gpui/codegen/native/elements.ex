@@ -346,10 +346,7 @@ defmodule GPUI.Codegen.Native.Elements do
 
   @spec non_empty_string_attr(term(), atom()) :: R.option(String.t())
   defrustp non_empty_string_attr(term, attr) do
-    case string_attr(term, attr) do
-      {:some, value} -> if value.is_empty(), do: nil, else: some(value)
-      nil -> nil
-    end
+    string_attr(term, attr).filter(fn value -> not value.is_empty() end)
   end
 
   @spec text_ranges_attr(term(), atom()) :: R.nif_result(R.vec(TextRange.t()))

@@ -27,6 +27,7 @@ defmodule GPUI.Runtime do
   use GPUI.Display.FrameAPI
 
   @call_timeout 5_000
+  @capture_timeout 30_000
   @event_history_limit 1_000
   @sync_retry_interval 50
 
@@ -144,6 +145,42 @@ defmodule GPUI.Runtime do
   @doc "Unsubscribes the calling process from runtime updates."
   @spec unsubscribe(GenServer.server()) :: :ok
   def unsubscribe(runtime), do: GenServer.call(runtime, :unsubscribe, @call_timeout)
+
+  @doc """
+  A window's layout in its last complete frame, from the display (see `GPUI.Inspector`):
+  a tree synchronized just now is in it once `await_frame/3` returns.
+  """
+  @spec inspect_layout(GenServer.server(), pos_integer()) :: {:ok, map()} | {:error, term()}
+  def inspect_layout(runtime, window_id),
+    do: GenServer.call(runtime, {:inspect_layout, window_id}, @call_timeout)
+
+  @doc false
+  # Draws a window the system asks no frames of (`c:GPUI.Display.draw_window/2`).
+  @spec draw_window(GenServer.server(), pos_integer()) :: :ok | {:error, term()}
+  def draw_window(runtime, window_id),
+    do: GenServer.call(runtime, {:draw_window, window_id}, @call_timeout)
+
+  @doc """
+  Injects a mouse, wheel, keyboard, focus, blur, or reveal input into a window through the
+  display's event pipeline (see `GPUI.Inspector`).
+  """
+  @spec inject_input(GenServer.server(), pos_integer(), map()) :: :ok | {:error, term()}
+  def inject_input(runtime, window_id, input)
+      when is_integer(window_id) and window_id > 0 and is_map(input),
+      do: GenServer.call(runtime, {:inject_input, window_id, input}, @call_timeout)
+
+  @doc """
+  A window's pixels as PNG, rendered by the display from the window's last frame (no
+  screen capture, so the window may be covered): `%{png:, width:, height:, scale:}` with
+  the size in pixels. `rect: {x, y, width, height}` (window points) crops the capture.
+  Displays without capture return `{:error, :unsupported}`.
+  """
+  @spec capture_window(GenServer.server(), pos_integer(), keyword()) ::
+          {:ok, %{png: binary(), width: pos_integer(), height: pos_integer(), scale: float()}}
+          | {:error, term()}
+  def capture_window(runtime, window_id, opts \\ [])
+      when is_integer(window_id) and window_id > 0 and is_list(opts),
+      do: GenServer.call(runtime, {:capture_window, window_id, opts}, @capture_timeout)
 
   @impl GenServer
   def init(opts) do
@@ -355,6 +392,45 @@ defmodule GPUI.Runtime do
         state.display,
         :await_frame_after,
         [window_id, generation, timeout],
+        from
+      )
+
+    {:noreply, state}
+  end
+
+  def handle_call({call, window_id}, from, state) when call in [:inspect_layout, :draw_window] do
+    :ok =
+      GPUI.Display.Support.reply_from_display(
+        state.display_module,
+        state.display,
+        call,
+        [window_id],
+        from
+      )
+
+    {:noreply, state}
+  end
+
+  def handle_call({:inject_input, window_id, input}, from, state) do
+    :ok =
+      GPUI.Display.Support.reply_from_display(
+        state.display_module,
+        state.display,
+        :inject_input,
+        [window_id, input],
+        from
+      )
+
+    {:noreply, state}
+  end
+
+  def handle_call({:capture_window, window_id, opts}, from, state) do
+    :ok =
+      GPUI.Display.Support.reply_from_display(
+        state.display_module,
+        state.display,
+        :capture_window,
+        [window_id, opts],
         from
       )
 

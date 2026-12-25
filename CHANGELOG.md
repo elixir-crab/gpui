@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### Changed
+
+- Build against the crates.io releases of GPUI (`gpui-pre` 0.3.16) and
+  `gpui-component` 0.13.0 instead of a pinned Zed git revision. Source builds
+  no longer fetch the Zed repository and now need Rust 1.100 or newer.
+### Fixed
+
+- Standalone `mix rust.fmt`, `rust.check`, `rust.clippy`,
+  `rust.headless.clippy`, `rust.core.clippy`, and `rust.test` compile their
+  maintainer modules before invoking them and default to the test environment,
+  avoiding undefined-module failures and redundant development NIF builds.
+### Added
+
+- Add read-only `GPUI.Inspector` (`runtimes/0`, `windows/1`, `layout/2`, `tree/2`,
+  `find/3`, `at/3`, `aria_snapshot/2`, `wait_for/3`, `expect/4`, `events/2`,
+  `assigns/2`) with `GPUI.Inspector.Locator`, exact frame-to-tree layout pairing, and
+  on-demand native layout recording via `c:GPUI.Display.inspect_layout/2`.
+- Add mouse, wheel, keyboard, focus, and control actions to `GPUI.Inspector` (`click/3`,
+  `dblclick/3`, `hover/3`, `move/3`, `down/3`, `up/3`, `drag/4`, `scroll/4`,
+  `scroll_to/3`, `press/3`, `type/3`, `fill/4`, `clear/3`, `focus/3`, `blur/2`,
+  `check/3`, `uncheck/3`, `select_option/4`), actionability waiting and `effect`
+  reporting, masked-input redaction, and native input dispatch via
+  `c:GPUI.Display.inject_input/3`.
+- Add window and element screenshots (`GPUI.Inspector.screenshot/3`) and baseline visual
+  assertions (`GPUI.Inspector.expect/4` with `screenshot:`, `GPUI.Inspector.Screenshot`)
+  backed by offscreen `capture_window` rendering on macOS and Windows (returning a clear
+  error on Linux in `gpui-pre` 0.3.16 and in builds without the `inspect` feature).
+
 ## 0.2.0 - 2026-09-08
 
 ### Breaking changes

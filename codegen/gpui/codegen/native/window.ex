@@ -122,6 +122,47 @@ defmodule GPUI.Codegen.Native.Window do
     set_theme_impl(nif_env(), runtime, mode)
   end
 
+  @nif schedule: :dirty_io
+  @spec inspect_layout(
+          R.resource(RuntimeResource.t()),
+          R.u64()
+        ) :: R.nif_result(term())
+  defnif inspect_layout(runtime, window_id) do
+    inspect_layout_impl(nif_env(), runtime, window_id)
+  end
+
+  @nif schedule: :dirty_io
+  @spec draw_window(
+          R.resource(RuntimeResource.t()),
+          R.u64()
+        ) :: R.nif_result(term())
+  defnif draw_window(runtime, window_id) do
+    draw_window_impl(nif_env(), runtime, window_id)
+  end
+
+  @nif schedule: :dirty_io
+  @spec inject_input(
+          R.resource(RuntimeResource.t()),
+          R.u64(),
+          [String.t()],
+          [R.f64()],
+          [String.t()]
+        ) :: R.nif_result(term())
+  defnif inject_input(runtime, window_id, names, numbers, modifiers) do
+    inject_input_impl(nif_env(), runtime, window_id, names, numbers, modifiers)
+  end
+
+  # `rect` is [] for the whole window or [x, y, width, height] in window points.
+  @nif schedule: :dirty_io
+  @spec capture_window(
+          R.resource(RuntimeResource.t()),
+          R.u64(),
+          [R.f64()]
+        ) :: R.nif_result(term())
+  defnif capture_window(runtime, window_id, rect) do
+    capture_window_impl(nif_env(), runtime, window_id, rect)
+  end
+
   @type root :: %{
           required(:tree) => term()
         }

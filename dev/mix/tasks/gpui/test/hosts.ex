@@ -55,8 +55,8 @@ defmodule Mix.Tasks.Gpui.Test.Hosts do
   defp assert_dependency_boundary!(host, feature_args) do
     graph = GPUI.Maintainer.CargoMetadata.load!(feature_args)
 
-    assert_single_package_id!(graph, "gpui")
-    assert_single_package_id!(graph, "gpui_platform")
+    assert_single_package_id!(graph, "gpui-pre")
+    assert_single_package_id!(graph, "gpui-pre-platform")
     assert_crate_types!(graph)
     assert_dependency!(graph, "gpui_nif", "gpui_core", host)
 
