@@ -366,3 +366,35 @@ layout. A display that does not implement `c:GPUI.Display.inspect_layout/2` or
 `c:GPUI.Display.inject_input/3` (such as `GPUI.Test.Display`) still supports `runtimes/0`,
 `windows/1`, `tree/2`, `events/2`, and `assigns/2`, and raises a clear error on layout
 reads or input injection.
+
+## Running headless
+
+Set `GPUI_HEADLESS=1`, configure `config :gpui, headless: true`, or pass
+`display_opts: [headless: true]` to run an application with hidden windows (and no Dock
+icon on macOS) that never take focus while `GPUI.Inspector` (and `GPUI_INSPECT=1` /
+`mix gpui.inspect`) reads, drives, and screenshots it:
+
+```sh
+GPUI_HEADLESS=1 GPUI_INSPECT=1 mix run --no-halt
+```
+
+- **One mode per process**: the first runtime started in a BEAM process decides whether
+  the native host is headless. Starting a windowed runtime after a headless one returns an
+  error on every platform; on Linux, starting a headless runtime after a windowed one also
+  returns an error.
+- **On-demand drawing**: hidden windows only draw when `GPUI.Inspector` reads, acts on, or
+  captures them, so animations and timer-driven redraws only advance when the window is
+  read. Direct calls to `GPUI.Runtime.await_frame/3` or `GPUI.Runtime.await_frame_after/4`
+  will time out without an inspector call.
+- **Action results**: `redrawn` is `nil`, because every read draws the window. A click that
+  only changes a control itself, such as opening a dropdown, reports no app event.
+- **Clipboard and system UI**: on macOS and Windows, copy/cut/paste still uses the system
+  clipboard (shared with the user); on Linux headless mode, clipboard reads return `nil`
+  and writes do nothing. File dialogs fail immediately with an error event, the system
+  bell is silenced, and custom window-chrome actions (drag, minimize, maximize) are
+  ignored.
+- **Focus**: element `phx-focus` and `phx-blur` events fire as focus moves or focused
+  elements leave the tree, but window-level focus/blur events do not fire and popup
+  controls that dismiss only on blur stay open until closed with Escape or a click.
+- **Linux**: headless mode needs no X11 or Wayland display server, and (as in windowed
+  mode) `screenshot/3` is unavailable on Linux.

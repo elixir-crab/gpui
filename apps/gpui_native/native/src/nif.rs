@@ -152,14 +152,28 @@ pub(crate) fn decode_image_impl<'a>(env: Env<'a>, bytes: Binary<'a>) -> NifResul
 
 pub(crate) fn start_runtime_impl<'a>(env: Env<'a>) -> NifResult<Term<'a>> {
     #[cfg(feature = "real-gpui")]
-    let runtime = ResourceArc::new(
-        RuntimeResource::new().map_err(|reason| rustler::Error::Term(Box::new(reason)))?,
-    );
+    match RuntimeResource::new() {
+        Ok(runtime) => Ok((atoms::ok(), ResourceArc::new(runtime)).encode(env)),
+        Err(reason) => Ok((atoms::error(), reason).encode(env)),
+    }
 
     #[cfg(not(feature = "real-gpui"))]
-    let runtime = ResourceArc::new(RuntimeResource::new());
+    Ok((atoms::ok(), ResourceArc::new(RuntimeResource::new())).encode(env))
+}
 
-    Ok((atoms::ok(), runtime).encode(env))
+pub(crate) fn start_headless_runtime_impl<'a>(env: Env<'a>) -> NifResult<Term<'a>> {
+    #[cfg(feature = "real-gpui")]
+    match RuntimeResource::new_with_headless(true) {
+        Ok(runtime) => Ok((atoms::ok(), ResourceArc::new(runtime)).encode(env)),
+        Err(reason) => Ok((atoms::error(), reason).encode(env)),
+    }
+
+    #[cfg(not(feature = "real-gpui"))]
+    Ok((
+        atoms::ok(),
+        ResourceArc::new(RuntimeResource::new_with_headless(true)),
+    )
+        .encode(env))
 }
 
 #[cfg(feature = "real-gpui")]

@@ -38,6 +38,10 @@ defmodule GPUI.Native.Generated do
         :erlang.nif_error(:nif_not_loaded)
       end
 
+      def start_headless_runtime do
+        :erlang.nif_error(:nif_not_loaded)
+      end
+
       def stop_runtime(_runtime) do
         :erlang.nif_error(:nif_not_loaded)
       end

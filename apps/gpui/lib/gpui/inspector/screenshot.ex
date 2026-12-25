@@ -199,10 +199,11 @@ defmodule GPUI.Inspector.Screenshot do
   # retries until it matches or the deadline runs out.
   defp await(runtime, target, settings) do
     deadline = System.monotonic_time(:millisecond) + settings.timeout
-    attempt(runtime, target, settings, deadline, nil, nil)
+    headless? = Drawn.headless?(runtime)
+    attempt(runtime, target, settings, deadline, headless?, nil, nil)
   end
 
-  defp attempt(runtime, target, settings, deadline, previous, mismatch) do
+  defp attempt(runtime, target, settings, deadline, headless?, previous, mismatch) do
     remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
     shot =
@@ -224,8 +225,8 @@ defmodule GPUI.Inspector.Screenshot do
         else
           Process.sleep(50)
           left = max(deadline - System.monotonic_time(:millisecond), 0)
-          _ = Drawn.await_frame(runtime, shot.window_id, Drawn.budget(left))
-          attempt(runtime, target, settings, deadline, shot, mismatch)
+          _ = Drawn.await_frame(runtime, shot.window_id, Drawn.budget(left), headless?)
+          attempt(runtime, target, settings, deadline, headless?, shot, mismatch)
         end
     end
   end

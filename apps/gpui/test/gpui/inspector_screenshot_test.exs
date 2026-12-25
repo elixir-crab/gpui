@@ -59,11 +59,15 @@ defmodule GPUI.InspectorScreenshotTest do
           layout_fn: Keyword.get(opts, :layout_fn),
           scale: Keyword.get(opts, :scale, 1.0),
           capture_error: Keyword.get(opts, :capture_error),
+          require_draw: Keyword.get(opts, :require_draw, false),
           snapshot: nil,
           drawn_snapshot: nil,
+          drawn: false,
           frame: 0,
           captures: 0,
           await_calls: 0,
+          stalled_awaits: 0,
+          draw_calls: 0,
           rects: []
         }
       end)
@@ -71,6 +75,8 @@ defmodule GPUI.InspectorScreenshotTest do
 
     def rects(display), do: Agent.get(display, &Enum.reverse(&1.rects))
     def await_calls(display), do: Agent.get(display, & &1.await_calls)
+    def stalled_awaits(display), do: Agent.get(display, & &1.stalled_awaits)
+    def draw_calls(display), do: Agent.get(display, & &1.draw_calls)
 
     def element(index, tag, {x, y, w, h}, opts \\ []) do
       %{
@@ -95,7 +101,7 @@ defmodule GPUI.InspectorScreenshotTest do
     def sync(display, snapshot) do
       # Store the new snapshot without marking it drawn until await_frame runs, so tests
       # verify screenshot/3 waits for the frame drawing the latest change.
-      Agent.update(display, fn state -> %{state | snapshot: snapshot} end)
+      Agent.update(display, fn state -> %{state | snapshot: snapshot, drawn: false} end)
     end
 
     @impl GPUI.Display
@@ -105,15 +111,45 @@ defmodule GPUI.InspectorScreenshotTest do
     def inject_event(_display, _event), do: {:ok, :ignored}
 
     @impl GPUI.Display
-    def await_frame(display, _window_id, _timeout) do
+    def draw_window(display, _window_id) do
       Agent.update(display, fn state ->
         %{
           state
           | drawn_snapshot: state.snapshot,
+            drawn: true,
             frame: state.frame + 1,
-            await_calls: state.await_calls + 1
+            draw_calls: state.draw_calls + 1
         }
       end)
+    end
+
+    @impl GPUI.Display
+    def await_frame(display, _window_id, timeout) do
+      {require_draw, drawn} =
+        Agent.get_and_update(display, fn state ->
+          next =
+            if state.require_draw do
+              stalled = if state.drawn, do: state.stalled_awaits, else: state.stalled_awaits + 1
+              %{state | await_calls: state.await_calls + 1, stalled_awaits: stalled}
+            else
+              %{
+                state
+                | drawn_snapshot: state.snapshot,
+                  drawn: true,
+                  frame: state.frame + 1,
+                  await_calls: state.await_calls + 1
+              }
+            end
+
+          {{state.require_draw, state.drawn}, next}
+        end)
+
+      if require_draw and not drawn do
+        Process.sleep(min(timeout, 500))
+        {:error, :timeout}
+      else
+        :ok
+      end
     end
 
     @impl GPUI.Display
@@ -539,6 +575,50 @@ defmodule GPUI.InspectorScreenshotTest do
       shot = Inspector.screenshot(runtime, nil)
       refute inspect(shot) =~ "hunter2"
       refute :binary.match(shot.png, "hunter2") != :nomatch
+    end
+
+    test "expect screenshot: on a headless runtime with changing tree draws without stalling" do
+      {runtime, display} = start_shot(headless: true, require_draw: true, scale: 1.0)
+
+      # Trigger a tree update right after the first capture so sync marks the window
+      # undrawn before the retry waits for the next frame.
+      updater =
+        spawn_link(fn ->
+          receive do
+            :first_capture -> {:ok, _} = Runtime.send_view(runtime, 1, {:color, "blue"})
+          end
+        end)
+
+      Agent.update(display, fn state ->
+        %{
+          state
+          | render_fn: fn snapshot, count, scale ->
+              if count == 1, do: send(updater, :first_capture)
+              shot_render(snapshot, count, scale)
+            end
+        }
+      end)
+
+      dir = tmp_dir()
+      results_dir = Path.join(dir, "results")
+      baseline = Screenshot.baseline_path("headless-change", dir, 1.0)
+      File.mkdir_p!(Path.dirname(baseline))
+      File.write!(baseline, solid_png(40, 30, {0, 0, 255, 255}))
+
+      started = System.monotonic_time(:millisecond)
+
+      assert %{pass: true, updated: false, observed: %{diff_pixels: 0}} =
+               Inspector.expect(runtime, "swatch",
+                 screenshot: "headless-change",
+                 dir: dir,
+                 results_dir: results_dir,
+                 timeout: 1_500
+               )
+
+      elapsed = System.monotonic_time(:millisecond) - started
+      assert ShotDisplay.stalled_awaits(display) == 0
+      assert ShotDisplay.draw_calls(display) >= 2
+      assert elapsed < 450
     end
   end
 end

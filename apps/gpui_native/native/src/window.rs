@@ -456,6 +456,7 @@ fn acknowledge_frame(
     let window_state = root.window_state.clone();
     let is_content = root.inspect_layer == crate::inspect::CONTENT_LAYER;
     let clear_runtime = root.runtime.clone();
+    let headless = root.runtime.headless;
     let window_id = root.window_id;
     let barrier = gpui::canvas(
         move |_bounds, window, _cx| {
@@ -464,10 +465,15 @@ fn acknowledge_frame(
                 .scheduled_frame_generation
                 .fetch_add(1, Ordering::AcqRel)
                 + 1;
-            let window_state = window_state.clone();
-            window.on_next_frame(move |_window, _cx| {
-                complete_frame(&window_state, generation, frame_generation)
-            });
+            // Headless windows receive no compositor frame callbacks, so registering
+            // `on_next_frame` would pile up closures that never run; `draw_gpui_window`
+            // calls `complete_frame` directly.
+            if !headless {
+                let window_state = window_state.clone();
+                window.on_next_frame(move |_window, _cx| {
+                    complete_frame(&window_state, generation, frame_generation)
+                });
+            }
         },
         move |_bounds, _prepaint, _window, _cx| {
             // Drop any reveal targeting a collection that did not render in this frame.
@@ -668,10 +674,24 @@ pub(crate) fn run_gpui(
     mut commands: mpsc::UnboundedReceiver<WindowCommand>,
     command_tx: mpsc::UnboundedSender<WindowCommand>,
     ready: std::sync::mpsc::SyncSender<Result<(), &'static str>>,
+    headless: bool,
 ) {
     use gpui::App;
 
     let application = gpui_platform::application().with_quit_mode(gpui::QuitMode::Explicit);
+
+    // On macOS, `WindowingRequest::Headless` selects `ActivationPolicy::Accessory` (no Dock
+    // icon or menu bar) while still allowing hidden `NSWindow`s and Metal `render_to_image`.
+    // On Linux, it starts `DisplayConnection::Headless` with `HeadlessWindow`s and no display
+    // server (X11/Wayland ignore `show: false`). Windows stays windowed because
+    // `WindowsPlatform` refuses `open_window` when started headless; windows stay hidden via
+    // `WindowOptions { show: false, focus: false }`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let application = if headless {
+        application.with_windowing(gpui::WindowingRequest::Headless)
+    } else {
+        application
+    };
 
     #[cfg(feature = "components")]
     let application = application.with_assets(gpui_kit_assets::Assets);
@@ -713,7 +733,11 @@ pub(crate) fn run_gpui(
         })
         .detach();
 
-        cx.activate(true);
+        if headless {
+            cx.set_cursor_hide_mode(gpui::CursorHideMode::Never);
+        } else {
+            cx.activate(true);
+        }
         let _ = ready.send(Ok(()));
     });
 }
@@ -936,6 +960,9 @@ fn clear_window_state(runtime: &SharedRuntime, window_id: u64) {
     if let Ok(mut focus_handles) = runtime.focus_handles.lock() {
         focus_handles.retain(|(id, _element_id), _handle| *id != window_id);
     }
+    if let Ok(mut focused) = runtime.headless_focused.lock() {
+        focused.remove(&window_id);
+    }
 }
 
 #[cfg(feature = "real-gpui")]
@@ -1030,12 +1057,19 @@ fn draw_gpui_window(
     let window = windows.get(&key).ok_or("unknown_window")?;
     // Read before drawing: the tree may be replaced from another thread meanwhile.
     let generation = window.state.requested_generation.load(Ordering::Acquire);
-    gpui::AnyWindowHandle::from(window.handle)
+    let runtime = window.runtime.clone();
+    let handle = gpui::AnyWindowHandle::from(window.handle);
+    handle
         .update(cx, |_root, native_window, cx| {
             native_window.refresh();
             native_window.draw(cx).clear(cx);
         })
         .map_err(|error| error.to_string())?;
+    if runtime.headless {
+        let _ = handle.update(cx, |_root, native_window, cx| {
+            crate::element::sync_headless_focus(&runtime, key.1, native_window, cx);
+        });
+    }
     let drawn = window
         .state
         .scheduled_frame_generation
@@ -1121,9 +1155,10 @@ fn inject_gpui_input(
         .get(&key)
         .ok_or_else(|| "unknown_window".to_string())?;
     let runtime = window.runtime.clone();
+    let focus_runtime = runtime.clone();
     let view = window.view.clone();
     let handle: gpui::AnyWindowHandle = window.handle.into();
-    handle
+    let result = handle
         .update(cx, |_root, native_window, cx| {
             for input in inputs {
                 match input {
@@ -1182,7 +1217,13 @@ fn inject_gpui_input(
             }
             Ok(())
         })
-        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    if focus_runtime.headless && result.is_ok() {
+        let _ = handle.update(cx, |_root, native_window, cx| {
+            crate::element::sync_headless_focus(&focus_runtime, key.1, native_window, cx);
+        });
+    }
+    result
 }
 
 #[cfg(feature = "real-gpui")]
@@ -1268,12 +1309,15 @@ fn open_gpui_window(
         })
     };
     let window_decorations = content_chrome.then_some(WindowDecorations::Client);
+    let headless = runtime.headless;
     let view = cx.new(|_cx| ElixirRoot::new(window_state, runtime.clone(), window_id, focus, blur));
     let view_for_root = view.clone();
 
     let task = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            focus: !headless,
+            show: !headless,
             is_resizable: resizable,
             window_min_size,
             titlebar,
@@ -1283,6 +1327,14 @@ fn open_gpui_window(
         },
         move |native_window, cx| {
             native_window.set_window_title(&title);
+            #[cfg(target_os = "windows")]
+            if headless {
+                // `WindowsWindow::open` skips `SetWindowPlacement` when `show` is false,
+                // leaving the hidden HWND at `CW_USEDEFAULT` and the D3D11 render target at
+                // 1x1 until resized. `SetWindowPos` without `SWP_SHOWWINDOW` resizes it
+                // while keeping it hidden.
+                native_window.resize(size(px(width), px(height)));
+            }
             if close_request {
                 let runtime = runtime.clone();
                 native_window.on_window_should_close(cx, move |_window, _cx| {

@@ -442,6 +442,13 @@ pub(crate) fn install_focus_observers(
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) {
+    // GPUI clears `WindowFocusEvent` paths while `window.active` is false, so `on_focus_in`
+    // and `on_focus_out` never fire in hidden headless windows; `sync_headless_focus` tracks
+    // `FocusHandle::is_focused` / `contains_focused` across headless draws instead.
+    if runtime.headless {
+        return;
+    }
+
     let runtime_for_focus = runtime.clone();
     let id_for_focus = id.clone();
     window
@@ -488,6 +495,123 @@ pub(crate) fn install_focus_observers(
             }
         })
         .detach();
+}
+
+/// Emits `phx-blur` and `phx-focus` events for a hidden headless window by comparing the
+/// currently rendered, focused handles (`FocusHandle::is_rendered` + `contains`, neither of
+/// which requires OS window activation) against the previous draw's set. Elements that leave
+/// the tree stop being rendered and receive one `phx-blur` using the binding they had.
+#[cfg(feature = "real-gpui")]
+pub(crate) fn sync_headless_focus(
+    runtime: &SharedRuntime,
+    window_id: u64,
+    window: &gpui::Window,
+    cx: &gpui::App,
+) {
+    let focused_handle = window
+        .focused(cx)
+        .filter(|focused| focused.is_rendered(window));
+
+    let bindings_snapshot: Vec<(String, crate::runtime::FocusBinding)> = runtime
+        .focus_bindings
+        .lock()
+        .map(|bindings| {
+            bindings
+                .iter()
+                .filter(|((win_id, _id), _binding)| *win_id == window_id)
+                .map(|((_win_id, id), binding)| (id.clone(), binding.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let handles: HashMap<String, gpui::FocusHandle> = runtime
+        .focus_handles
+        .lock()
+        .map(|handles| {
+            bindings_snapshot
+                .iter()
+                .filter_map(|(id, _binding)| {
+                    handles
+                        .get(&(window_id, id.clone()))
+                        .cloned()
+                        .map(|handle| (id.clone(), handle))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut now_focused: HashMap<String, Option<String>> = HashMap::new();
+    let mut focus_events: HashMap<String, Option<String>> = HashMap::new();
+    if let Some(focused_handle) = focused_handle {
+        for (id, (focus_event, blur_event)) in bindings_snapshot {
+            if handles.get(&id).is_some_and(|handle| {
+                handle.is_rendered(window) && handle.contains(&focused_handle, window)
+            }) {
+                now_focused.insert(id.clone(), blur_event);
+                focus_events.insert(id, focus_event);
+            }
+        }
+    }
+
+    let (mut blurred, mut focused) = {
+        let Ok(mut states) = runtime.headless_focused.lock() else {
+            return;
+        };
+        let previous = states.entry(window_id).or_default();
+        let blurred: Vec<(String, Option<String>)> = previous
+            .iter()
+            .filter(|(id, _blur)| !now_focused.contains_key(*id))
+            .map(|(id, blur)| (id.clone(), blur.clone()))
+            .collect();
+        let focused: Vec<String> = now_focused
+            .keys()
+            .filter(|id| !previous.contains_key(*id))
+            .cloned()
+            .collect();
+        if blurred.is_empty() && focused.is_empty() {
+            // Keep stored blur bindings up to date in case an element's phx-blur changed.
+            *previous = now_focused;
+            return;
+        }
+        *previous = now_focused;
+        (blurred, focused)
+    };
+    blurred.sort_by(|a, b| a.0.cmp(&b.0));
+    focused.sort();
+
+    for (id, saved_blur) in blurred {
+        let event = runtime
+            .focus_bindings
+            .lock()
+            .ok()
+            .and_then(|bindings| bindings.get(&(window_id, id.clone())).cloned())
+            .map_or(saved_blur, |(_focus, blur)| blur);
+        if let Some(event) = event {
+            let _ = push_event(
+                runtime,
+                NativeEvent::Focus {
+                    kind: InputKind::Blur,
+                    window_id,
+                    event,
+                    id,
+                },
+            );
+        }
+    }
+
+    for id in focused {
+        if let Some(Some(event)) = focus_events.remove(&id) {
+            let _ = push_event(
+                runtime,
+                NativeEvent::Focus {
+                    kind: InputKind::Focus,
+                    window_id,
+                    event,
+                    id,
+                },
+            );
+        }
+    }
 }
 
 #[cfg(feature = "real-gpui")]
@@ -1078,11 +1202,14 @@ pub(crate) fn apply_window_control(
 ) -> gpui::Stateful<gpui::Div> {
     use gpui::{InteractiveElement, MouseButton, StatefulInteractiveElement, WindowControlArea};
 
+    #[cfg(not(target_os = "windows"))]
+    let headless = runtime.headless;
+
     match control.as_deref() {
         Some("drag") => {
             element = element.window_control_area(WindowControlArea::Drag);
             #[cfg(not(target_os = "windows"))]
-            {
+            if !headless {
                 element = element.on_mouse_down(MouseButton::Left, move |event, window, _cx| {
                     if event.click_count == 2 {
                         #[cfg(target_os = "macos")]
@@ -1107,14 +1234,14 @@ pub(crate) fn apply_window_control(
         Some("maximize") => {
             element = element.window_control_area(WindowControlArea::Max);
             #[cfg(not(target_os = "windows"))]
-            {
+            if !headless {
                 element = element.on_click(|_event, window, _cx| window.zoom_window());
             }
         }
         Some("minimize") => {
             element = element.window_control_area(WindowControlArea::Min);
             #[cfg(not(target_os = "windows"))]
-            {
+            if !headless {
                 element = element.on_click(|_event, window, _cx| window.minimize_window());
             }
         }

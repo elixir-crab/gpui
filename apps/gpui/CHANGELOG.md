@@ -36,6 +36,8 @@
   `mix gpui.inspect` for driving an opt-in running app (`GPUI_INSPECT=1` or
   `config :gpui, inspect: true`) over loopback TCP, and scrub masked-input failure
   details in `GPUI.Session` so secrets never reach logs or inspector errors.
+- Run an app without showing its windows: `GPUI_HEADLESS=1`, `config :gpui, headless: true`
+  or `display_opts: [headless: true]`. `GPUI.Inspector` reads and drives it as usual.
 
 ## 0.2.0-rc.1 - 2026-09-02
 

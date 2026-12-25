@@ -41,21 +41,27 @@ defmodule GPUI.Inspector.Drawn do
 
   @doc "Window `window_id`'s layout and the tree its frame drew, within `budget`."
   @spec read(GenServer.server(), pos_integer(), budget()) :: {:ok, t()} | {:error, String.t()}
-  def read(runtime, window_id, budget), do: read(runtime, window_id, budget, 1)
+  def read(runtime, window_id, budget),
+    do: read(runtime, window_id, budget, headless?(runtime))
 
-  defp read(runtime, window_id, {deadline, timeout} = budget, reads) do
+  @spec read(GenServer.server(), pos_integer(), budget(), boolean()) ::
+          {:ok, t()} | {:error, String.t()}
+  def read(runtime, window_id, budget, headless?),
+    do: read(runtime, window_id, budget, headless?, 1)
+
+  defp read(runtime, window_id, {deadline, timeout} = budget, headless?, reads) do
     with {:ok, tree} <- tree(runtime, window_id),
-         {:ok, layout} <- drawn_layout(runtime, window_id, budget) do
+         {:ok, layout} <- drawn_layout(runtime, window_id, budget, headless?) do
       case pair(runtime, window_id, tree, layout) do
         {:ok, drawn} ->
           {:ok, drawn}
 
         {:again, _why} when reads < @min_reads ->
-          read(runtime, window_id, budget, reads + 1)
+          read(runtime, window_id, budget, headless?, reads + 1)
 
         {:again, why} ->
           if now() < deadline,
-            do: read(runtime, window_id, budget, reads + 1),
+            do: read(runtime, window_id, budget, headless?, reads + 1),
             else: {:error, message(why, window_id, timeout)}
       end
     end
@@ -124,12 +130,12 @@ defmodule GPUI.Inspector.Drawn do
 
   # The layout once the window drew the display's latest tree; nil when the display has
   # no layout.
-  defp drawn_layout(runtime, window_id, budget) do
-    with :ok <- await_drawn(runtime, window_id, budget),
-         do: read_layout(runtime, window_id, budget, @layout_attempts)
+  defp drawn_layout(runtime, window_id, budget, headless?) do
+    with :ok <- await_drawn(runtime, window_id, budget, headless?),
+         do: read_layout(runtime, window_id, budget, headless?, @layout_attempts)
   end
 
-  defp read_layout(runtime, window_id, budget, attempts) do
+  defp read_layout(runtime, window_id, budget, headless?, attempts) do
     case Runtime.inspect_layout(runtime, window_id) do
       {:ok, %{frame: frame, newly_enabled: false} = layout} when frame > 0 ->
         {:ok, layout}
@@ -138,9 +144,9 @@ defmodule GPUI.Inspector.Drawn do
         # Recording was just turned on, or no frame has been drawn since: draw one.
         _ = Runtime.request_frame(runtime)
 
-        with :ok <- await_drawn(runtime, window_id, budget) do
-          Process.sleep(16)
-          read_layout(runtime, window_id, budget, attempts - 1)
+        with :ok <- await_drawn(runtime, window_id, budget, headless?) do
+          unless headless?, do: Process.sleep(16)
+          read_layout(runtime, window_id, budget, headless?, attempts - 1)
         end
 
       {:ok, layout} ->
@@ -157,8 +163,8 @@ defmodule GPUI.Inspector.Drawn do
   # Waits until the window drew the display's latest tree. A window that still hasn't has
   # the layout of the frame before: an error, rather than that layout as if it were
   # current. A display without frame barriers has only the layout as it stands.
-  defp await_drawn(runtime, window_id, {_deadline, timeout} = budget) do
-    case await_frame(runtime, window_id, budget) do
+  defp await_drawn(runtime, window_id, {_deadline, timeout} = budget, headless?) do
+    case await_frame(runtime, window_id, budget, headless?) do
       :ok ->
         :ok
 
@@ -178,24 +184,40 @@ defmodule GPUI.Inspector.Drawn do
   @doc """
   Waits until window `window_id` drew the display's latest tree, within `budget`.
 
-  The system asks no frames of a window that other windows cover, so that window is told to
-  draw. Its tree can change again before the wait for that frame starts, so it is told
-  again until a frame has the latest one.
+  The system asks no frames of a headless window, or of one that other windows cover, so
+  that window is told to draw. Its tree can change again before the wait for that frame
+  starts, so it is told again until a frame has the latest one.
   """
-  @spec await_frame(GenServer.server(), pos_integer(), budget()) :: :ok | {:error, term()}
-  def await_frame(runtime, window_id, {deadline, _timeout} = budget) do
-    case Runtime.await_frame(runtime, window_id, @unasked_frame_ms) do
-      {:error, :timeout} ->
-        _ = Runtime.draw_window(runtime, window_id)
+  @spec await_frame(GenServer.server(), pos_integer(), budget(), boolean()) ::
+          :ok | {:error, term()}
+  def await_frame(runtime, window_id, budget),
+    do: await_frame(runtime, window_id, budget, headless?(runtime))
 
-        if now() < deadline,
-          do: await_frame(runtime, window_id, budget),
-          else: Runtime.await_frame(runtime, window_id, @unasked_frame_ms)
+  def await_frame(runtime, window_id, budget, true),
+    do: draw_until_latest(runtime, window_id, budget)
+
+  def await_frame(runtime, window_id, budget, false) do
+    case Runtime.await_frame(runtime, window_id, @unasked_frame_ms) do
+      {:error, :timeout} -> draw_until_latest(runtime, window_id, budget)
+      reply -> reply
+    end
+  end
+
+  defp draw_until_latest(runtime, window_id, {deadline, _timeout} = budget) do
+    _ = Runtime.draw_window(runtime, window_id)
+
+    case Runtime.await_frame(runtime, window_id, @unasked_frame_ms) do
+      {:error, :timeout} = timeout ->
+        if now() < deadline, do: draw_until_latest(runtime, window_id, budget), else: timeout
 
       reply ->
         reply
     end
   end
+
+  @doc "Whether `runtime`'s display is running headless."
+  @spec headless?(GenServer.server()) :: boolean()
+  def headless?(runtime), do: Map.get(Runtime.info(runtime), :headless?, false)
 
   defp now, do: System.monotonic_time(:millisecond)
 end

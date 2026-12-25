@@ -368,7 +368,9 @@ impl NativeTextInput {
         if self.selected_range.is_empty() {
             let prev = self.previous_boundary(self.cursor_offset());
             if prev == self.cursor_offset() {
-                window.play_system_bell();
+                if !self.runtime.headless {
+                    window.play_system_bell();
+                }
                 return;
             }
             self.select_to(prev, cx);
@@ -380,7 +382,9 @@ impl NativeTextInput {
         if self.selected_range.is_empty() {
             let next = self.next_boundary(self.cursor_offset());
             if next == self.cursor_offset() {
-                window.play_system_bell();
+                if !self.runtime.headless {
+                    window.play_system_bell();
+                }
                 return;
             }
             self.select_to(next, cx);

@@ -140,8 +140,8 @@ defmodule GPUI.Inspector do
 
   # The window's model: its tree and the layout of the frame that drew it (`Drawn`),
   # waiting for that frame until `budget` (`Drawn.budget/1`) runs out.
-  defp model(runtime, window_id, budget \\ Drawn.budget(@timeout)) do
-    case drawn!(runtime, window_id, budget) do
+  defp model(runtime, window_id, budget \\ Drawn.budget(@timeout), headless? \\ nil) do
+    case drawn!(runtime, window_id, budget, headless?) do
       %{layout: nil} ->
         raise ArgumentError, "this display has no layout to inspect (not GPUI.Display.Native)"
 
@@ -150,8 +150,13 @@ defmodule GPUI.Inspector do
     end
   end
 
-  defp drawn!(runtime, window_id, budget) do
-    case Drawn.read(runtime, window_id, budget) do
+  defp drawn!(runtime, window_id, budget, headless? \\ nil) do
+    result =
+      if is_boolean(headless?),
+        do: Drawn.read(runtime, window_id, budget, headless?),
+        else: Drawn.read(runtime, window_id, budget)
+
+    case result do
       {:ok, drawn} -> drawn
       {:error, message} -> raise ArgumentError, message
     end
@@ -707,8 +712,11 @@ defmodule GPUI.Inspector do
   # Scrolls with the button held until the element `locator` names needs no scrolling:
   # the wheel turns at `pointer` (over the area, else at its centre); a lazy list's item
   # it doesn't draw is scrolled to first.
-  defp scroll_held(runtime, window_id, locator, pointer, turns) do
-    model = model(runtime, window_id)
+  defp scroll_held(runtime, window_id, locator, pointer, turns),
+    do: scroll_held(runtime, window_id, locator, pointer, turns, Drawn.headless?(runtime))
+
+  defp scroll_held(runtime, window_id, locator, pointer, turns, headless?) do
+    model = model(runtime, window_id, Drawn.budget(@timeout), headless?)
 
     case actionable(model, locator, [:visible], nil, nil) do
       {:scroll, area, target} when turns >= @scroll_attempts ->
@@ -717,16 +725,16 @@ defmodule GPUI.Inspector do
                 "while the drag holds the button (#{turns} turns)"
 
       {:scroll, area, %{reveal: _} = target} ->
-        scroll_step(runtime, window_id, model, area, target)
-        scroll_held(runtime, window_id, locator, pointer, turns + 1)
+        scroll_step(runtime, window_id, model, area, target, headless?)
+        scroll_held(runtime, window_id, locator, pointer, turns + 1, headless?)
 
       {:scroll, area, target} ->
         at = if within_area?(pointer, area), do: pointer, else: Model.center(area)
         if at != pointer, do: input!(runtime, window_id, :move, at, button: "left")
         {dx, dy} = scroll_delta(area, target)
         input!(runtime, window_id, :scroll, at, delta_x: -dx, delta_y: -dy)
-        settle_frame(runtime, window_id, @settle_ms)
-        scroll_held(runtime, window_id, locator, at, turns + 1)
+        settle_frame(runtime, window_id, @settle_ms, Drawn.budget(@timeout), headless?)
+        scroll_held(runtime, window_id, locator, at, turns + 1, headless?)
 
       # In view, or not to be had (locating it says why).
       _scrolled ->
@@ -754,10 +762,12 @@ defmodule GPUI.Inspector do
 
   # Moves with the button held from `from` to `to` in `steps` moves, a frame apart.
   defp glide(runtime, window_id, {x0, y0}, {x1, y1}, steps) do
+    headless? = Drawn.headless?(runtime)
+
     for step <- 1..steps do
       point = {x0 + (x1 - x0) * step / steps, y0 + (y1 - y0) * step / steps}
       input!(runtime, window_id, :move, point, button: "left")
-      settle_frame(runtime, window_id, 16)
+      settle_frame(runtime, window_id, 16, Drawn.budget(@timeout), headless?)
     end
   end
 
@@ -1014,9 +1024,11 @@ defmodule GPUI.Inspector do
   # One character at a time, letting the application handle each before the next, as a
   # person types: a controlled input re-renders its value between keystrokes.
   defp type_characters(runtime, window_id, text) do
+    headless? = Drawn.headless?(runtime)
+
     for character <- String.graphemes(text) do
       input!(runtime, window_id, :text, {0, 0}, key: character)
-      settle_frame(runtime, window_id, 30)
+      settle_frame(runtime, window_id, 30, Drawn.budget(@timeout), headless?)
     end
   end
 
@@ -1727,12 +1739,12 @@ defmodule GPUI.Inspector do
   # timeout passes: `{:ok, observed}` or `{:timeout, last observed}`.
   defp poll(runtime, window_id, opts, observe, done?) do
     budget = Drawn.budget(Keyword.get(opts, :timeout, @timeout))
-    poll_loop(runtime, window_id, observe, done?, budget)
+    poll_loop(runtime, window_id, observe, done?, budget, Drawn.headless?(runtime))
   end
 
-  defp poll_loop(runtime, window_id, observe, done?, {deadline, _timeout} = budget) do
+  defp poll_loop(runtime, window_id, observe, done?, {deadline, _timeout} = budget, headless?) do
     # `{:observed, value}`, or `{:missing, why}` when there is nothing to observe yet.
-    observed = observe.(model(runtime, window_id, budget))
+    observed = observe.(model(runtime, window_id, budget, headless?))
 
     cond do
       match?({:observed, _}, observed) and done?.(elem(observed, 1)) ->
@@ -1742,14 +1754,14 @@ defmodule GPUI.Inspector do
         {:timeout, elem(observed, 1)}
 
       true ->
-        settle_frame(runtime, window_id, 50, budget)
-        poll_loop(runtime, window_id, observe, done?, budget)
+        settle_frame(runtime, window_id, 50, budget, headless?)
+        poll_loop(runtime, window_id, observe, done?, budget, headless?)
     end
   end
 
-  defp settle_frame(runtime, window_id, ms, budget) do
+  defp settle_frame(runtime, window_id, ms, budget, headless?) do
     Process.sleep(ms)
-    _ = Drawn.await_frame(runtime, window_id, budget)
+    _ = Drawn.await_frame(runtime, window_id, budget, headless?)
     :ok
   end
 
@@ -2020,19 +2032,28 @@ defmodule GPUI.Inspector do
     if at != nil, do: offset!(at)
     timeout = Keyword.get(opts, :timeout, @timeout)
     deadline = System.monotonic_time(:millisecond) + timeout
-    state = %{previous: nil, scrolls: 0, target: target, timeout: timeout, at: at}
+
+    state = %{
+      previous: nil,
+      scrolls: 0,
+      target: target,
+      timeout: timeout,
+      at: at,
+      headless?: Drawn.headless?(runtime)
+    }
+
     await_actionable(runtime, window_id, Locator.parse(target), checks, deadline, state)
   end
 
   defp await_actionable(runtime, window_id, locator, checks, deadline, state) do
-    model = model(runtime, window_id, {deadline, state.timeout})
+    model = model(runtime, window_id, {deadline, state.timeout}, state.headless?)
 
     case actionable(model, locator, checks, state.previous, state.at) do
       {:ok, element, point} ->
         {element, point, model}
 
       {:scroll, area, element} when state.scrolls < @scroll_attempts ->
-        scroll_step(runtime, window_id, model, area, element)
+        scroll_step(runtime, window_id, model, area, element, state.headless?)
         state = %{state | scrolls: state.scrolls + 1, previous: nil}
         await_actionable(runtime, window_id, locator, checks, deadline, state)
 
@@ -2075,7 +2096,7 @@ defmodule GPUI.Inspector do
             "timed out after #{state.timeout}ms waiting for #{Locator.describe(state.target)} " <>
               "to be #{check_word(check)}: #{detail}"
     else
-      settle_frame(runtime, window_id, 16, {deadline, state.timeout})
+      settle_frame(runtime, window_id, 16, {deadline, state.timeout}, state.headless?)
       await_actionable(runtime, window_id, locator, checks, deadline, state)
     end
   end
@@ -2218,21 +2239,21 @@ defmodule GPUI.Inspector do
 
   # Not drawn: its collection scrolls its item to the top of its view. The wheel would
   # take a turn per few items, a virtual list measuring the items it passes.
-  defp scroll_step(runtime, window_id, model, area, %{reveal: _} = element) do
+  defp scroll_step(runtime, window_id, model, area, %{reveal: _} = element, headless?) do
     input!(runtime, window_id, :reveal, {0, 0},
       key: area.id,
       clicks: Model.item_position(model, element)
     )
 
-    settle_frame(runtime, window_id, @settle_ms)
+    settle_frame(runtime, window_id, @settle_ms, Drawn.budget(@timeout), headless?)
   end
 
-  defp scroll_step(runtime, window_id, _model, area, element) do
+  defp scroll_step(runtime, window_id, _model, area, element, headless?) do
     {dx, dy} = scroll_delta(area, element)
     center = {area.x + area.width / 2, area.y + area.height / 2}
     input!(runtime, window_id, :move, center)
     input!(runtime, window_id, :scroll, center, delta_x: -dx, delta_y: -dy)
-    settle_frame(runtime, window_id, @settle_ms)
+    settle_frame(runtime, window_id, @settle_ms, Drawn.budget(@timeout), headless?)
   end
 
   # How far `area` scrolls to show `element` whole, with a margin of 8 points.
@@ -2281,11 +2302,12 @@ defmodule GPUI.Inspector do
     collector = start_collector(runtime)
     masked? = Keyword.get(opts, :masked, false)
     secret_field = Keyword.get(opts, :secret_field)
+    headless? = Drawn.headless?(runtime)
 
     try do
-      before = effect_probe(runtime, window_id)
+      before = effect_probe(runtime, window_id, headless?)
       returned = fun.()
-      settle_frame(runtime, window_id, @settle_ms)
+      settle_frame(runtime, window_id, @settle_ms, Drawn.budget(@timeout), headless?)
       raw_events = stop_collector(collector)
       masked_event? = Enum.any?(raw_events, &(&1[:masked] == true))
       redact_action? = masked? or (secret_field != nil and masked_event?)
@@ -2303,7 +2325,7 @@ defmodule GPUI.Inspector do
 
       Map.merge(result, %{
         events: events,
-        effect: effect(before, effect_probe(runtime, window_id), events)
+        effect: effect(before, effect_probe(runtime, window_id, headless?), events)
       })
     after
       stop_collector(collector)
@@ -2378,13 +2400,18 @@ defmodule GPUI.Inspector do
     end
   end
 
-  defp effect_probe(runtime, window_id) do
+  defp effect_probe(runtime, window_id, headless?) do
     assigns = window(runtime, window: window_id).root.assigns
 
     frame =
-      case Runtime.frame_token(runtime, window_id) do
-        {:ok, generation} -> generation
-        _unavailable -> nil
+      if headless? do
+        # Every read draws a headless window: a new frame says nothing about the action.
+        :unknown
+      else
+        case Runtime.frame_token(runtime, window_id) do
+          {:ok, generation} -> generation
+          _unavailable -> nil
+        end
       end
 
     {assigns, frame}
@@ -2396,7 +2423,7 @@ defmodule GPUI.Inspector do
           Map.get(assigns_before, key) != Map.get(assigns_after, key),
           do: key
 
-    redrawn = frame_before != nil and frame_after != frame_before
+    redrawn = if frame_before != :unknown, do: frame_before != nil and frame_after != frame_before
 
     %{
       handled: length(events),
@@ -2404,11 +2431,21 @@ defmodule GPUI.Inspector do
       redrawn: redrawn,
       verdict:
         cond do
-          changed != [] -> "changed state"
-          events != [] -> "handled, no state change"
+          changed != [] ->
+            "changed state"
+
+          events != [] ->
+            "handled, no state change"
+
           # A control's own state (a dropdown opening, hover) redraws without telling the app.
-          redrawn -> "no app event; the window redrew (a control's own change or hover)"
-          true -> "no effect: nothing handled"
+          redrawn ->
+            "no app event; the window redrew (a control's own change or hover)"
+
+          redrawn == nil ->
+            "no app event; headless, so a control's own change would not show here"
+
+          true ->
+            "no effect: nothing handled"
         end
     }
   end

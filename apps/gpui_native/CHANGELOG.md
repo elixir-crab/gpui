@@ -30,6 +30,8 @@
   and the `inspect` Cargo feature enabled for dev/test desktop source builds) using
   `Window::render_to_image` on macOS and Windows, returning a clear error on Linux in
   `gpui-pre` 0.3.16 and in builds compiled without `inspect`.
+- Headless apps: windows stay hidden and never take the focus, and on Linux no display
+  server is needed. System file dialogs fail with an error instead of opening.
 
 ### Compatibility
 

@@ -67,6 +67,9 @@ defmodule GPUI.Native.Backend do
   @doc "Starts one native runtime namespace."
   def start_runtime, do: call(:start_runtime, [])
 
+  @doc "Starts one headless native runtime namespace."
+  def start_headless_runtime, do: call(:start_headless_runtime, [])
+
   @doc "Stops one native runtime namespace."
   def stop_runtime(runtime), do: call(:stop_runtime, [runtime])
 

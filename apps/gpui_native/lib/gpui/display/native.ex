@@ -121,14 +121,15 @@ defmodule GPUI.Display.Native do
   @impl GenServer
   def init(opts) do
     identity = Keyword.get(opts, :application_identity)
+    headless? = Keyword.get_lazy(opts, :headless, &GPUI.Runtime.headless?/0) === true
 
     with :ok <- native_compiled(),
-         :ok <- initialize_identity(identity),
-         {:ok, runtime} <- GPUI.Native.Backend.start_runtime(),
-         :ok <- initialize_theme(runtime, Keyword.get(opts, :theme)) do
+         {:ok, runtime} <- start_native_runtime(headless?, identity),
+         :ok <- initialize_theme_or_stop(runtime, Keyword.get(opts, :theme)) do
       {:ok,
        %{
          runtime: runtime,
+         headless?: headless?,
          windows: %{},
          # Each window's latest trees, newest first, by the generation the native window
          # gave them: a layout names the one its frame drew. More than the latest only
@@ -283,6 +284,43 @@ defmodule GPUI.Display.Native do
       {:error,
        {:native_not_compiled,
         "set `config :gpui_native, build_native: true` outside renderer-independent test environments"}}
+    end
+  end
+
+  defp start_native_runtime(true, identity) do
+    # Start the headless host before `set_app_identity`, which initializes the
+    # process-global GPUI host if it isn't running yet.
+    with {:ok, runtime} <- GPUI.Native.Backend.start_headless_runtime(),
+         :ok <- initialize_identity_or_stop(runtime, identity) do
+      {:ok, runtime}
+    end
+  end
+
+  defp start_native_runtime(false, identity) do
+    with :ok <- initialize_identity(identity) do
+      GPUI.Native.Backend.start_runtime()
+    end
+  end
+
+  defp initialize_identity_or_stop(runtime, identity) do
+    case initialize_identity(identity) do
+      :ok ->
+        :ok
+
+      {:error, _reason} = error ->
+        _ = GPUI.Native.Backend.stop_runtime(runtime)
+        error
+    end
+  end
+
+  defp initialize_theme_or_stop(runtime, mode) do
+    case initialize_theme(runtime, mode) do
+      :ok ->
+        :ok
+
+      {:error, _reason} = error ->
+        _ = GPUI.Native.Backend.stop_runtime(runtime)
+        error
     end
   end
 

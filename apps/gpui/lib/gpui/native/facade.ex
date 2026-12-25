@@ -38,6 +38,10 @@ defmodule GPUI.Native.Facade do
         apply(GPUI.Native.Backend.module(), :start_runtime, [])
       end
 
+      def start_headless_runtime() do
+        apply(GPUI.Native.Backend.module(), :start_headless_runtime, [])
+      end
+
       def stop_runtime(_runtime) do
         apply(GPUI.Native.Backend.module(), :stop_runtime, [_runtime])
       end

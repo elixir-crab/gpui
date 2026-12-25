@@ -21,6 +21,11 @@ fn start_runtime<'a>(env: Env<'a>) -> NifResult<Term<'a>> {
 }
 #[rustler::nif(schedule = "DirtyIo")]
 #[allow(unused_variables)]
+fn start_headless_runtime<'a>(env: Env<'a>) -> NifResult<Term<'a>> {
+    start_headless_runtime_impl(env)
+}
+#[rustler::nif(schedule = "DirtyIo")]
+#[allow(unused_variables)]
 fn stop_runtime<'a>(
     env: Env<'a>,
     runtime: ResourceArc<RuntimeResource>,

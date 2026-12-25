@@ -47,12 +47,20 @@ defmodule GPUI.Runtime do
           session: pid(),
           display: pid(),
           display_module: module(),
+          headless?: boolean(),
           events: [map()],
           poll_interval: pos_integer() | nil,
           revision: non_neg_integer(),
           subscribers: %{pid() => reference()},
           unsynchronized?: boolean()
         }
+
+  @doc "Whether `GPUI_HEADLESS=1` or `config :gpui, headless: true` asks for headless windows."
+  @spec headless?() :: boolean()
+  def headless?,
+    do:
+      System.get_env("GPUI_HEADLESS") == "1" or
+        Application.get_env(:gpui, :headless, false) == true
 
   @doc "Starts a runtime linked to the caller."
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -190,6 +198,12 @@ defmodule GPUI.Runtime do
     identity = GPUI.Application.identity(app)
     display_module = Keyword.get(opts, :display, GPUI.Display.Native)
     display_opts = Keyword.get(opts, :display_opts, [])
+    headless? = Keyword.get_lazy(display_opts, :headless, &headless?/0) === true
+
+    display_opts =
+      if headless?,
+        do: Keyword.put_new(display_opts, :headless, true),
+        else: display_opts
 
     display_opts =
       if identity,
@@ -210,6 +224,7 @@ defmodule GPUI.Runtime do
         session: session,
         display: display,
         display_module: display_module,
+        headless?: headless?,
         events: [],
         poll_interval: poll_interval,
         revision: 0,
@@ -241,6 +256,7 @@ defmodule GPUI.Runtime do
        identity: state.identity,
        session: state.session,
        display: state.display_module,
+       headless?: state.headless?,
        windows: length(windows),
        revision: state.revision,
        synchronized?: not state.unsynchronized?

@@ -1076,13 +1076,15 @@ defmodule GPUI.Inspector.Server do
   end
 
   defp capabilities(runtime) do
-    module = GPUI.Runtime.info(runtime).display
+    info = GPUI.Runtime.info(runtime)
+    module = info.display
     Code.ensure_loaded(module)
 
     %{
       commands: @commands,
       layout: function_exported?(module, :inspect_layout, 2),
       input: function_exported?(module, :inject_input, 3),
+      headless: Map.get(info, :headless?, false),
       os: :os.type() |> Tuple.to_list() |> Enum.map_join("/", &to_string/1)
     }
   end

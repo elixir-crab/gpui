@@ -15,16 +15,24 @@ use std::{
 };
 
 #[cfg(feature = "real-gpui")]
-type FocusBinding = (Option<String>, Option<String>);
+pub(crate) type FocusBinding = (Option<String>, Option<String>);
 #[cfg(feature = "real-gpui")]
 type FocusBindingKey = (u64, String);
 
 #[cfg(feature = "real-gpui")]
+struct GpuiHost {
+    commands: mpsc::UnboundedSender<WindowCommand>,
+    headless: bool,
+}
+
+#[cfg(feature = "real-gpui")]
 static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 #[cfg(feature = "real-gpui")]
-static GPUI_COMMANDS: OnceLock<mpsc::UnboundedSender<WindowCommand>> = OnceLock::new();
+static GPUI_HOST: OnceLock<GpuiHost> = OnceLock::new();
 
 pub(crate) struct RuntimeState {
+    #[cfg(feature = "real-gpui")]
+    pub(crate) headless: bool,
     pub(crate) events: Mutex<Vec<NativeEvent>>,
     #[cfg(feature = "components")]
     component_host: OnceLock<gpui_components::host::ComponentHost>,
@@ -41,6 +49,8 @@ pub(crate) struct RuntimeState {
     #[cfg(feature = "real-gpui")]
     pub(crate) focus_handles: Mutex<HashMap<(u64, String), crate::gpui::FocusHandle>>,
     #[cfg(feature = "real-gpui")]
+    pub(crate) headless_focused: Mutex<HashMap<u64, HashMap<String, Option<String>>>>,
+    #[cfg(feature = "real-gpui")]
     pub(crate) element_bounds: Mutex<HashMap<(u64, String), crate::event::ElementBoundsGeometry>>,
     #[cfg(feature = "real-gpui")]
     pub(crate) inspector: crate::inspect::Inspector,
@@ -49,8 +59,18 @@ pub(crate) struct RuntimeState {
 pub(crate) type SharedRuntime = Arc<RuntimeState>;
 
 impl RuntimeState {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_headless(false)
+    }
+
+    pub(crate) fn with_headless(headless: bool) -> Self {
+        #[cfg(not(feature = "real-gpui"))]
+        let _ = headless;
+
         Self {
+            #[cfg(feature = "real-gpui")]
+            headless,
             events: Mutex::new(Vec::new()),
             #[cfg(feature = "components")]
             component_host: OnceLock::new(),
@@ -66,6 +86,8 @@ impl RuntimeState {
             focus_observers: Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "real-gpui")]
             focus_handles: Mutex::new(HashMap::new()),
+            #[cfg(feature = "real-gpui")]
+            headless_focused: Mutex::new(HashMap::new()),
             #[cfg(feature = "real-gpui")]
             element_bounds: Mutex::new(HashMap::new()),
             #[cfg(feature = "real-gpui")]
@@ -99,18 +121,29 @@ impl rustler::Resource for RuntimeResource {}
 impl RuntimeResource {
     #[cfg(feature = "real-gpui")]
     pub(crate) fn new() -> Result<Self, &'static str> {
+        Self::new_with_headless(false)
+    }
+
+    #[cfg(feature = "real-gpui")]
+    pub(crate) fn new_with_headless(headless: bool) -> Result<Self, &'static str> {
+        let command_tx = gpui_command_sender_for_runtime(headless)?;
         Ok(Self {
-            state: Arc::new(RuntimeState::new()),
+            state: Arc::new(RuntimeState::with_headless(headless)),
             id: NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
-            command_tx: gpui_command_sender()?,
+            command_tx,
             stopped: AtomicBool::new(false),
         })
     }
 
     #[cfg(not(feature = "real-gpui"))]
     pub(crate) fn new() -> Self {
+        Self::new_with_headless(false)
+    }
+
+    #[cfg(not(feature = "real-gpui"))]
+    pub(crate) fn new_with_headless(headless: bool) -> Self {
         Self {
-            state: Arc::new(RuntimeState::new()),
+            state: Arc::new(RuntimeState::with_headless(headless)),
         }
     }
 }
@@ -130,27 +163,73 @@ impl Drop for RuntimeResource {
 }
 
 #[cfg(feature = "real-gpui")]
+fn check_host_headless_compatibility(
+    host_headless: bool,
+    requested_headless: bool,
+) -> Result<(), &'static str> {
+    if !requested_headless && host_headless {
+        return Err(
+            "headless_host_mismatch: GPUI host was already started headless; \
+             windowed runtimes cannot start after a headless one in the same process",
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if requested_headless && !host_headless {
+        return Err(
+            "headless_host_mismatch: Linux GPUI host was already started windowed; \
+             start the process with GPUI_HEADLESS=1 or config :gpui, headless: true",
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "real-gpui")]
 pub(crate) fn gpui_command_sender() -> Result<mpsc::UnboundedSender<WindowCommand>, &'static str> {
-    if let Some(sender) = GPUI_COMMANDS.get() {
-        return if sender.is_closed() {
-            Err("gpui_runtime_stopped")
-        } else {
-            Ok(sender.clone())
-        };
+    start_or_get_command_sender(false, false)
+}
+
+#[cfg(feature = "real-gpui")]
+fn gpui_command_sender_for_runtime(
+    headless: bool,
+) -> Result<mpsc::UnboundedSender<WindowCommand>, &'static str> {
+    start_or_get_command_sender(headless, true)
+}
+
+#[cfg(feature = "real-gpui")]
+fn start_or_get_command_sender(
+    headless: bool,
+    check_mode: bool,
+) -> Result<mpsc::UnboundedSender<WindowCommand>, &'static str> {
+    if let Some(host) = GPUI_HOST.get() {
+        if host.commands.is_closed() {
+            return Err("gpui_runtime_stopped");
+        }
+        if check_mode {
+            check_host_headless_compatibility(host.headless, headless)?;
+        }
+        return Ok(host.commands.clone());
     }
 
     let (sender, receiver) = mpsc::unbounded();
 
-    match GPUI_COMMANDS.set(sender.clone()) {
+    match GPUI_HOST.set(GpuiHost {
+        commands: sender.clone(),
+        headless,
+    }) {
         Ok(()) => {
-            crate::host::start(receiver, sender.clone())?;
+            crate::host::start(receiver, sender.clone(), headless)?;
             Ok(sender)
         }
-        Err(_sender) => GPUI_COMMANDS
-            .get()
-            .filter(|sender| !sender.is_closed())
-            .cloned()
-            .ok_or("gpui_runtime_start_failed"),
+        Err(_host) => {
+            let host = GPUI_HOST.get().ok_or("gpui_runtime_start_failed")?;
+            if host.commands.is_closed() {
+                return Err("gpui_runtime_stopped");
+            }
+            if check_mode {
+                check_host_headless_compatibility(host.headless, headless)?;
+            }
+            Ok(host.commands.clone())
+        }
     }
 }
 
