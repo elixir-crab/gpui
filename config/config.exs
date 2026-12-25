@@ -1,6 +1,7 @@
 import Config
 
 config :gpui_native, build_native: true
+config :gpui_native, window_capture: config_env() not in [:prod, :release]
 
 cond do
   config_env() == :e2e ->

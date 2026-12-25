@@ -140,7 +140,7 @@ gpui_component::Root
 This permits real dialog, input, and component mechanics without alternate
 test-only product implementations.
 
-The pinned GPUI revision includes
+The `gpui-pre` release GPUI builds against includes
 [zed-industries/zed#62775](https://github.com/zed-industries/zed/pull/62775), so
 `TestWindow` reports `raw_window_handle::HandleError::NotSupported` instead of
 panicking when a component requests an unavailable raw window or display handle.

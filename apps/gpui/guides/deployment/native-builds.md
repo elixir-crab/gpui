@@ -66,7 +66,7 @@ until matching native runtime evidence and release artifacts pass.
 ## Source builds
 
 `gpui_native` packages the complete native workspace at
-`apps/gpui_native/native`. The repository pins Rust 1.95.0 in
+`apps/gpui_native/native`. The repository pins Rust 1.100.1 in
 `rust-toolchain.toml`.
 
 Force source compilation with:
@@ -144,10 +144,9 @@ documentation, dependency audits, RustQ freshness, source-build fallback,
 native host artifacts, and a no-Rust precompiled consumer. Linux GNU artifacts
 retain the `GLIBC_2.35` ceiling.
 
-Zed's Apache-licensed `sum_tree` uses only the `ztracing::instrument` surface,
-but Zed declares its tracing facade as GPL-3. GPUI patches that facade with
-`apps/gpui_native/native/compat/ztracing`, which re-exports the upstream
-MIT/Apache `tracing` API. `gpui-component` is Apache-2.0.
+GPUI builds against the crates.io `gpui-pre` snapshot of Zed's GPUI and
+`gpui-component`, all Apache-2.0. No Zed git dependency or license shim is
+involved.
 
 Native E2E remains a separate evidence layer. Release claims cover only
 platforms validated with real windows and interaction.

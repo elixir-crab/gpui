@@ -28,6 +28,17 @@ actions!(
     ]
 );
 
+/// A shortcut with the platform's primary modifier: Cmd on macOS, Ctrl elsewhere.
+macro_rules! primary {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $key)
+        } else {
+            concat!("ctrl-", $key)
+        }
+    };
+}
+
 pub(crate) fn bind_input_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, None),
@@ -36,10 +47,10 @@ pub(crate) fn bind_input_keys(cx: &mut App) {
         KeyBinding::new("right", Right, None),
         KeyBinding::new("shift-left", SelectLeft, None),
         KeyBinding::new("shift-right", SelectRight, None),
-        KeyBinding::new("cmd-a", SelectAll, None),
-        KeyBinding::new("cmd-v", Paste, None),
-        KeyBinding::new("cmd-c", Copy, None),
-        KeyBinding::new("cmd-x", Cut, None),
+        KeyBinding::new(primary!("a"), SelectAll, None),
+        KeyBinding::new(primary!("v"), Paste, None),
+        KeyBinding::new(primary!("c"), Copy, None),
+        KeyBinding::new(primary!("x"), Cut, None),
         KeyBinding::new("home", Home, None),
         KeyBinding::new("end", End, None),
     ]);
@@ -161,6 +172,7 @@ impl NativeTextInput {
                     window_id: self.window_id,
                     event: event.clone(),
                     value: Some(EventValue::String(value)),
+                    masked: false,
                 },
             )
             .is_err()
@@ -356,7 +368,9 @@ impl NativeTextInput {
         if self.selected_range.is_empty() {
             let prev = self.previous_boundary(self.cursor_offset());
             if prev == self.cursor_offset() {
-                window.play_system_bell();
+                if !self.runtime.headless {
+                    window.play_system_bell();
+                }
                 return;
             }
             self.select_to(prev, cx);
@@ -368,7 +382,9 @@ impl NativeTextInput {
         if self.selected_range.is_empty() {
             let next = self.next_boundary(self.cursor_offset());
             if next == self.cursor_offset() {
-                window.play_system_bell();
+                if !self.runtime.headless {
+                    window.play_system_bell();
+                }
                 return;
             }
             self.select_to(next, cx);
@@ -531,14 +547,6 @@ struct NativeTextInputPrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
-}
-
-impl IntoElement for NativeTextInputElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for NativeTextInputElement {

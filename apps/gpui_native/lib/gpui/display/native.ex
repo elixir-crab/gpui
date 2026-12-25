@@ -10,6 +10,11 @@ defmodule GPUI.Display.Native do
 
   @behaviour GPUI.Display
 
+  # Trees kept per window for layouts to name the one their frame drew, once something
+  # reads layouts (before, only the latest): every tree since the one the window's last
+  # layout read drew (a later layout draws one of those), up to this many.
+  @kept_trees 64
+
   @impl GPUI.Display
   def start_link(opts) do
     GenServer.start_link(__MODULE__, opts, name: Keyword.get(opts, :name))
@@ -76,15 +81,63 @@ defmodule GPUI.Display.Native do
   def set_theme(display, mode) when mode in [:light, :dark],
     do: GenServer.call(display, {:set_theme, mode})
 
+  @doc """
+  A window's laid-out elements in its last complete frame (`c:GPUI.Display.inspect_layout/2`,
+  with the `:tree` that frame drew for its `:generation`, or `nil` when that tree is no
+  longer kept).
+  """
+  @impl GPUI.Display
+  def inspect_layout(display, window_id) when is_integer(window_id) and window_id > 0,
+    do: GenServer.call(display, {:inspect_layout, window_id})
+
+  @doc "Draws a window now, whether or not the system asks it for a frame."
+  @impl GPUI.Display
+  def draw_window(display, window_id) when is_integer(window_id) and window_id > 0,
+    do: GenServer.call(display, {:draw_window, window_id})
+
+  @doc "Dispatches an injected mouse, keyboard, focus, blur, or reveal input into a native window."
+  @impl GPUI.Display
+  def inject_input(display, window_id, input)
+      when is_integer(window_id) and window_id > 0 and is_map(input),
+      do: GenServer.call(display, {:inject_input, window_id, input})
+
+  @doc """
+  A window's pixels as PNG, rendered offscreen by GPUI from the window's last frame
+  (`c:GPUI.Display.capture_window/3`). `rect: {x, y, width, height}` (window points) crops
+  the capture.
+  """
+  @impl GPUI.Display
+  def capture_window(display, window_id, opts \\ [])
+      when is_integer(window_id) and window_id > 0 and is_list(opts) do
+    rect =
+      case Keyword.get(opts, :rect) do
+        nil -> []
+        {x, y, w, h} -> Enum.map([x, y, w, h], &(&1 / 1))
+      end
+
+    GenServer.call(display, {:capture_window, window_id, rect}, 30_000)
+  end
+
   @impl GenServer
   def init(opts) do
     identity = Keyword.get(opts, :application_identity)
+    headless? = Keyword.get_lazy(opts, :headless, &GPUI.Runtime.headless?/0) === true
 
     with :ok <- native_compiled(),
-         :ok <- initialize_identity(identity),
-         {:ok, runtime} <- GPUI.Native.Backend.start_runtime(),
-         :ok <- initialize_theme(runtime, Keyword.get(opts, :theme)) do
-      {:ok, %{runtime: runtime, windows: %{}, resources: %{}}}
+         {:ok, runtime} <- start_native_runtime(headless?, identity),
+         :ok <- initialize_theme_or_stop(runtime, Keyword.get(opts, :theme)) do
+      {:ok,
+       %{
+         runtime: runtime,
+         headless?: headless?,
+         windows: %{},
+         # Each window's latest trees, newest first, by the generation the native window
+         # gave them: a layout names the one its frame drew. More than the latest only
+         # once a layout has been read (`inspected`).
+         trees: %{},
+         inspected: false,
+         resources: %{}
+       }}
     else
       {:error, reason} -> {:stop, reason}
     end
@@ -157,6 +210,63 @@ defmodule GPUI.Display.Native do
     {:reply, reply, state}
   end
 
+  # The layout of the window's last frame with the tree that frame drew (`:tree`, nil when
+  # no longer kept), for `GPUI.Inspector` to pair the two exactly. Trees older than that
+  # one are no frame's any more: they go.
+  def handle_call({:inspect_layout, window_id}, _from, state) do
+    case GPUI.Native.Backend.inspect_layout(state.runtime, window_id) do
+      {:ok, %{generation: generation} = layout} when generation > 0 ->
+        layout = Map.put(layout, :tree, drawn_tree(state, window_id, generation))
+        state = forget_trees_before(%{state | inspected: true}, window_id, generation)
+        {:reply, {:ok, layout}, state}
+
+      other ->
+        {:reply, other, state}
+    end
+  end
+
+  def handle_call({:draw_window, window_id}, _from, state) do
+    reply = GPUI.Native.Backend.draw_window(state.runtime, window_id)
+    {:reply, normalize_frame_reply(reply), state}
+  end
+
+  def handle_call({:inject_input, window_id, input}, _from, state) do
+    names = [
+      Map.fetch!(input, :kind),
+      Map.get(input, :button) || "",
+      Map.get(input, :key) || ""
+    ]
+
+    numbers = Enum.map([:x, :y, :delta_x, :delta_y, :clicks], &((Map.get(input, &1) || 0) / 1))
+
+    reply =
+      case GPUI.Native.Backend.inject_input(
+             state.runtime,
+             window_id,
+             names,
+             numbers,
+             Map.get(input, :modifiers) || []
+           ) do
+        {:ok, _result} -> :ok
+        {:error, "unknown_window"} -> {:error, :window_not_found}
+        {:error, reason} -> {:error, reason}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:capture_window, window_id, rect}, _from, state) do
+    reply =
+      case GPUI.Native.Backend.capture_window(state.runtime, window_id, rect) do
+        {:error, "unknown_window"} -> {:error, :window_not_found}
+        {:error, "capture_unsupported" <> _} -> {:error, :capture_not_built}
+        {:error, "capture_unavailable: " <> reason} -> {:error, {:capture_unavailable, reason}}
+        other -> other
+      end
+
+    {:reply, reply, state}
+  end
+
   defp async_frame_reply(from, call),
     do: GPUI.Display.Support.async_reply(from, call, &normalize_frame_reply/1)
 
@@ -174,6 +284,43 @@ defmodule GPUI.Display.Native do
       {:error,
        {:native_not_compiled,
         "set `config :gpui_native, build_native: true` outside renderer-independent test environments"}}
+    end
+  end
+
+  defp start_native_runtime(true, identity) do
+    # Start the headless host before `set_app_identity`, which initializes the
+    # process-global GPUI host if it isn't running yet.
+    with {:ok, runtime} <- GPUI.Native.Backend.start_headless_runtime(),
+         :ok <- initialize_identity_or_stop(runtime, identity) do
+      {:ok, runtime}
+    end
+  end
+
+  defp start_native_runtime(false, identity) do
+    with :ok <- initialize_identity(identity) do
+      GPUI.Native.Backend.start_runtime()
+    end
+  end
+
+  defp initialize_identity_or_stop(runtime, identity) do
+    case initialize_identity(identity) do
+      :ok ->
+        :ok
+
+      {:error, _reason} = error ->
+        _ = GPUI.Native.Backend.stop_runtime(runtime)
+        error
+    end
+  end
+
+  defp initialize_theme_or_stop(runtime, mode) do
+    case initialize_theme(runtime, mode) do
+      :ok ->
+        :ok
+
+      {:error, _reason} = error ->
+        _ = GPUI.Native.Backend.stop_runtime(runtime)
+        error
     end
   end
 
@@ -209,7 +356,8 @@ defmodule GPUI.Display.Native do
           into: MapSet.new(),
           do: window_id
 
-    %{state | windows: Map.drop(state.windows, MapSet.to_list(closed_ids))}
+    closed = MapSet.to_list(closed_ids)
+    %{state | windows: Map.drop(state.windows, closed), trees: Map.drop(state.trees, closed)}
   end
 
   defp sync_snapshot(state, %{windows: windows, resources: resources}) do
@@ -255,9 +403,49 @@ defmodule GPUI.Display.Native do
     removed = Map.keys(state.windows) -- Map.keys(desired)
 
     with :ok <- each_ok(removed, &close_window(state.runtime, &1)),
-         :ok <-
-           each_ok(desired, fn {_id, {config, window}} -> sync_window(state, window, config) end) do
-      {:ok, %{state | windows: Map.new(desired, fn {id, {config, _window}} -> {id, config} end)}}
+         {:ok, trees} <- sync_each(state, desired) do
+      windows = Map.new(desired, fn {id, {config, _window}} -> {id, config} end)
+      {:ok, %{state | windows: windows, trees: trees}}
+    end
+  end
+
+  defp sync_each(state, desired) do
+    trees = Map.take(state.trees, Map.keys(desired))
+    limit = if state.inspected, do: @kept_trees, else: 1
+
+    Enum.reduce_while(desired, {:ok, trees}, fn {id, {config, window}}, {:ok, trees} ->
+      case sync_window(state, window, config) do
+        {:ok, how, generation} ->
+          {:cont, {:ok, keep_tree(trees, id, {how, generation, window}, limit)}}
+
+        {:error, reason} ->
+          {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  # The window's tree of `generation`, with at most `limit` kept: a window that opened
+  # starts its list again (its generations do).
+  defp keep_tree(trees, id, {how, generation, window}, limit) do
+    tree = {generation, get_in(window, [:root, :tree])}
+    kept = if how == :opened, do: [], else: Map.get(trees, id, [])
+    Map.put(trees, id, Enum.take([tree | kept], limit))
+  end
+
+  defp drawn_tree(state, window_id, generation) do
+    Enum.find_value(Map.get(state.trees, window_id, []), fn {kept, tree} ->
+      if kept == generation, do: tree
+    end)
+  end
+
+  defp forget_trees_before(state, window_id, generation) do
+    case Map.fetch(state.trees, window_id) do
+      {:ok, kept} ->
+        kept = Enum.filter(kept, fn {kept, _tree} -> kept >= generation end)
+        %{state | trees: Map.put(state.trees, window_id, kept)}
+
+      :error ->
+        state
     end
   end
 
@@ -270,23 +458,15 @@ defmodule GPUI.Display.Native do
   end
 
   defp sync_window(state, %{id: id} = window, config) do
-    result =
-      case Map.fetch(state.windows, id) do
-        {:ok, ^config} ->
-          update_or_reopen_window(state.runtime, window)
+    case Map.fetch(state.windows, id) do
+      {:ok, ^config} ->
+        update_or_reopen_window(state.runtime, window)
 
-        {:ok, _changed_config} ->
-          with :ok <- close_window(state.runtime, id) do
-            GPUI.Native.Backend.open_window(state.runtime, window)
-          end
+      {:ok, _changed_config} ->
+        with :ok <- close_window(state.runtime, id), do: open_window(state.runtime, window)
 
-        :error ->
-          GPUI.Native.Backend.open_window(state.runtime, window)
-      end
-
-    case result do
-      {:ok, _value} -> :ok
-      {:error, reason} -> {:error, reason}
+      :error ->
+        open_window(state.runtime, window)
     end
   end
 
@@ -296,8 +476,16 @@ defmodule GPUI.Display.Native do
 
   defp update_or_reopen_window(runtime, %{id: id} = window) do
     case GPUI.Native.Backend.update_window(runtime, id, get_in(window, [:root, :tree])) do
-      {:error, "unknown_window"} -> GPUI.Native.Backend.open_window(runtime, window)
-      result -> result
+      {:ok, generation} -> {:ok, :updated, generation}
+      {:error, "unknown_window"} -> open_window(runtime, window)
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp open_window(runtime, window) do
+    case GPUI.Native.Backend.open_window(runtime, window) do
+      {:ok, generation} -> {:ok, :opened, generation}
+      {:error, reason} -> {:error, reason}
     end
   end
 

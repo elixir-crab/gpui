@@ -20,6 +20,8 @@ pub(crate) type ComponentTree = super::uniform_collection::ComponentUniformColle
 #[derive(Clone, Debug)]
 struct TreeItem {
     id: String,
+    /// The item's tree position (`crate::element::child_positions`).
+    index: usize,
     parent_id: Option<String>,
     level: usize,
     branch: bool,
@@ -44,6 +46,8 @@ struct VisibleTree {
     toggle_event: String,
     range_event: Option<String>,
     item_height: f32,
+    /// The layer and tree generation the tree was rendered in (`crate::inspect::in_layer`).
+    layer: (u64, u64),
 }
 
 #[cfg(feature = "components")]
@@ -69,12 +73,20 @@ pub(crate) fn render(
         StatefulInteractiveElement, Styled,
     };
 
+    // The items render when they come into view, numbered from where they stand.
+    let inspecting = context.runtime.inspector.enabled();
+    let tree_index = context.current_tree_index();
+    let positions = inspecting.then(|| crate::element::child_positions(tree_index, &node.children));
     let items = node
         .children
         .into_iter()
-        .filter_map(|child| match child {
+        .enumerate()
+        .filter_map(|(position, child)| match child {
             ElementNode::TreeItemComponent(item) => Some(TreeItem {
                 id: item.id,
+                index: positions
+                    .as_ref()
+                    .map_or(0, |positions| positions[position]),
                 parent_id: item.parent_id,
                 level: usize::try_from(item.level).unwrap_or(usize::MAX).max(1),
                 branch: item.branch,
@@ -138,6 +150,13 @@ pub(crate) fn render(
         },
     );
     component.reconcile_reveal(reveal, node.reveal_strategy.as_deref());
+    component.reveal_requested(
+        &context.runtime,
+        context.window_id,
+        &node.id,
+        offset,
+        items.len(),
+    );
     component.reset_range_without_event(node.range.as_deref());
     let scroll_handle = component.scroll_handle.clone();
     let focus_handle = component.focus_handle.clone();
@@ -153,10 +172,25 @@ pub(crate) fn render(
         toggle_event: node.toggle.clone().unwrap_or_default(),
         range_event: node.range.clone(),
         item_height: (node.item_height as f32).max(1.0),
+        layer: (
+            crate::inspect::current_layer(),
+            crate::inspect::current_generation(),
+        ),
     };
     let processor = context.cx.processor(move |root, range, window, cx| {
-        render_visible(root, &visible_tree, range, window, cx)
+        let (layer, generation) = visible_tree.layer;
+        crate::inspect::in_layer(layer, generation, || {
+            render_visible(root, &visible_tree, range, window, cx)
+        })
     });
+    let observer = crate::element::collection_observer(
+        tree_index,
+        &node.id,
+        "ui_tree",
+        crate::inspect::InspectScroll::Handle(scroll_handle.0.borrow().base_handle.clone()),
+        Some(focus_handle.clone()),
+        context,
+    );
 
     let runtime = context.runtime.clone();
     let window_id = context.window_id;
@@ -177,6 +211,7 @@ pub(crate) fn render(
     )
     .role(Role::Tree)
     .aria_label(node.label.unwrap_or_else(|| "Tree".to_string()))
+    .children(observer)
     .track_focus(&focus_handle.tab_stop(!disabled))
     .on_key_down(move |event, window, cx| {
         if disabled {
@@ -283,11 +318,24 @@ fn render_visible(
         let event_id = item.id.clone();
         let branch = item.branch;
         let item_element_id = format!("gpui-elixir-tree-item-{window_id}-{tree_id}-{item_id}");
-        let children = {
+        let observer = crate::element::item_observer(
+            item.index,
+            &item.id,
+            "ui_tree_item",
+            !item.disabled,
+            &runtime,
+            window_id,
+        );
+        let offset = usize::from(observer.is_some());
+        let element = apply_generated_render_styles(gpui::div(), item.style)
+            .h(gpui::px(tree.item_height))
+            .children(observer);
+        let element = {
             let mut item_context = ElementRenderContext {
                 runtime: runtime.clone(),
                 window_id,
                 next_element_id: 0,
+                tree_index: item.index + 1,
                 id_namespace: format!("tree-{tree_id}-{item_id}"),
                 active_input_ids: &mut active_input_ids,
                 input_entities: &mut component.input_entities,
@@ -295,18 +343,18 @@ fn render_visible(
                 window,
                 cx,
             };
-            item.children
-                .into_iter()
-                .map(|child| child.render(&mut item_context))
-                .collect::<Vec<_>>()
+            crate::element::render_inspected_children(
+                element,
+                offset,
+                item.children,
+                &mut item_context,
+            )
         };
-        let mut element = apply_generated_render_styles(gpui::div(), item.style)
-            .h(gpui::px(tree.item_height))
+        let mut element = element
             .id(item_element_id)
             .role(Role::TreeItem)
             .aria_level(item.level)
-            .aria_selected(selected)
-            .children(children);
+            .aria_selected(selected);
         if let Some(position) = item.position {
             element = element.aria_position_in_set(position);
         }

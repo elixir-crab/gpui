@@ -6,7 +6,13 @@ pub(crate) enum NativeEvent {
     Copy { window_id: u64, event: String },
     Click { window_id: u64, event: String },
     Command { window_id: u64, event: String },
-    Input { kind: InputKind, window_id: u64, event: String, value: Option<EventValue> },
+    Input {
+        kind: InputKind,
+        window_id: u64,
+        event: String,
+        value: Option<EventValue>,
+        masked: bool,
+    },
     #[cfg(feature = "components")]
     Transaction {
         window_id: u64,
@@ -84,8 +90,8 @@ pub(crate) fn encode_native_event<'a>(
         NativeEvent::Command { window_id, event } => {
             encode_named_event(env, atoms::command(), window_id, event)
         }
-        NativeEvent::Input { kind, window_id, event, value } => {
-            encode_input_event(env, &kind, window_id, event, value)
+        NativeEvent::Input { kind, window_id, event, value, masked } => {
+            encode_input_event(env, &kind, window_id, event, value, masked)
         }
         #[cfg(feature = "components")]
         NativeEvent::Transaction { window_id, event, transaction, revision } => {
