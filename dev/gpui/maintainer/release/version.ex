@@ -1,7 +1,7 @@
 defmodule GPUI.Maintainer.Release.Version do
   @moduledoc "Typed access to coordinated package release versions."
 
-  @packages [:gpui, :gpui_components, :gpui_native]
+  @packages [:gpui, :gpui_components, :gpui_native, :gpui_dev]
 
   @spec package_names() :: [atom()]
   def package_names, do: @packages

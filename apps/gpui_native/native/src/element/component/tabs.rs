@@ -58,6 +58,10 @@ pub(crate) fn render(
     let window_id = context.window_id;
     let change_event = node.change.clone();
     let disabled = node.disabled;
+    let owner_index = runtime
+        .inspector
+        .enabled()
+        .then(|| context.current_tree_index() as u32);
     let tabs = node
         .options
         .iter()
@@ -112,6 +116,28 @@ pub(crate) fn render(
                             &action_value,
                         );
                     });
+            }
+            if let Some(owner_index) = owner_index {
+                let meta = crate::inspect::InspectMeta {
+                    index: index as u32,
+                    owner: Some(owner_index),
+                    tag: "ui_tab".to_string(),
+                    features: if disabled {
+                        Vec::new()
+                    } else {
+                        vec!["click".to_string(), "focus".to_string()]
+                    },
+                    role: Some("tab".to_string()),
+                    label: Some(option.label.clone()),
+                    value: Some(option.value.clone()),
+                    focus: Some(focus.clone()),
+                    ..Default::default()
+                };
+                tab = tab.child(crate::inspect::element_observer(
+                    meta,
+                    runtime.clone(),
+                    window_id,
+                ));
             }
             tab
         })

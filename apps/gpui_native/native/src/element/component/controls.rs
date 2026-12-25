@@ -63,7 +63,7 @@ pub(crate) fn render_button_component(
     }
     button = button.label(node.label);
     for child in node.children {
-        button = button.child(child.render(context));
+        button = button.child(crate::element::render_inspected_child(child, context));
     }
     if click_event.is_some()
         || clipboard_event.is_some()
@@ -149,7 +149,7 @@ pub(crate) fn render_checkbox_component(
 
     checkbox = checkbox.label(node.label);
     for child in node.children {
-        checkbox = checkbox.child(child.render(context));
+        checkbox = checkbox.child(crate::element::render_inspected_child(child, context));
     }
     if let Some(event) = node.change {
         checkbox = checkbox.on_click(move |checked, _window, _cx| {
@@ -160,6 +160,7 @@ pub(crate) fn render_checkbox_component(
                     window_id,
                     event: event.clone(),
                     value: Some(EventValue::Boolean(*checked)),
+                    masked: false,
                 },
             );
         });

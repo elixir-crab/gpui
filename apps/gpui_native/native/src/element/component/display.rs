@@ -92,6 +92,21 @@ pub(crate) fn start_file_read(
     use gpui::AppContext;
 
     let operation_id = NEXT_FILE_OPERATION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if runtime.headless {
+        let _ = crate::push_event(
+            &runtime,
+            crate::NativeEvent::FileDialog {
+                window_id,
+                event,
+                operation_id,
+                result: FileDialogResult::Error(
+                    "file dialogs are unavailable in headless mode".to_string(),
+                ),
+            },
+        );
+        return;
+    }
+
     let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
         files: true,
         directories: false,

@@ -4,7 +4,7 @@ defmodule Mix.Tasks.Gpui.Release.Check do
   @shortdoc "Validates public packages, docs, and dependency licenses"
 
   @acknowledged_rust_advisories ["RUSTSEC-2026-0194", "RUSTSEC-2026-0195"]
-  @packages ~w(gpui gpui_components gpui_native)
+  @packages ~w(gpui gpui_components gpui_native gpui_dev)
 
   @impl Mix.Task
   def run(_args) do

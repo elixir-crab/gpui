@@ -258,6 +258,8 @@ generate "native-stubs", "apps/gpui/lib/gpui/native/generated.ex" do
           set_app_identity:
             MetaAST.function!(GPUI.Codegen.Native.RuntimeBoundary, :set_app_identity),
           start_runtime: MetaAST.function!(GPUI.Codegen.Native.RuntimeBoundary, :start_runtime),
+          start_headless_runtime:
+            MetaAST.function!(GPUI.Codegen.Native.RuntimeBoundary, :start_headless_runtime),
           stop_runtime: MetaAST.function!(GPUI.Codegen.Native.RuntimeBoundary, :stop_runtime),
           open_window: MetaAST.function!(GPUI.Codegen.Native.Window, :open_window),
           update_window: MetaAST.function!(GPUI.Codegen.Native.Window, :update_window),
@@ -266,6 +268,10 @@ generate "native-stubs", "apps/gpui/lib/gpui/native/generated.ex" do
           frame_token: MetaAST.function!(GPUI.Codegen.Native.Window, :frame_token),
           await_frame_after: MetaAST.function!(GPUI.Codegen.Native.Window, :await_frame_after),
           set_theme: MetaAST.function!(GPUI.Codegen.Native.Window, :set_theme),
+          inspect_layout: MetaAST.function!(GPUI.Codegen.Native.Window, :inspect_layout),
+          draw_window: MetaAST.function!(GPUI.Codegen.Native.Window, :draw_window),
+          inject_input: MetaAST.function!(GPUI.Codegen.Native.Window, :inject_input),
+          capture_window: MetaAST.function!(GPUI.Codegen.Native.Window, :capture_window),
           put_resource: MetaAST.function!(GPUI.Codegen.Native.ResourceBoundary, :put_resource),
           drop_resource: MetaAST.function!(GPUI.Codegen.Native.ResourceBoundary, :drop_resource),
           drain_events: MetaAST.function!(GPUI.Codegen.Native.EventBoundary, :drain_events),
@@ -282,7 +288,8 @@ generate "native-stubs", "apps/gpui/lib/gpui/native/generated.ex" do
             MetaAST.function!(GPUI.Codegen.Native.TestBoundary, :native_test_focus),
           native_test_click:
             MetaAST.function!(GPUI.Codegen.Native.TestBoundary, :native_test_click),
-          native_test_drag: MetaAST.function!(GPUI.Codegen.Native.TestBoundary, :native_test_drag),
+          native_test_drag:
+            MetaAST.function!(GPUI.Codegen.Native.TestBoundary, :native_test_drag),
           native_test_click_at:
             MetaAST.function!(GPUI.Codegen.Native.TestBoundary, :native_test_click_at),
           native_test_scroll:

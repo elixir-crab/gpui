@@ -20,6 +20,15 @@ pub(crate) fn render(
     use gpui_component::popover::Popover;
     use std::sync::{Arc, Mutex};
 
+    let inspecting = context.runtime.inspector.enabled();
+    let tree_index = context.current_tree_index();
+    let trigger_at = if inspecting {
+        super::slot_position(tree_index, &node.children, |child| {
+            matches!(child, crate::ElementNode::DropdownMenuTriggerComponent(_))
+        })
+    } else {
+        0
+    };
     let (trigger, item_nodes) = match dropdown_slots(node.children) {
         Some(slots) => slots,
         None => return super::invalid_slots(),
@@ -175,7 +184,12 @@ pub(crate) fn render(
             );
             cx.stop_propagation();
         })
-        .child(super::render_dropdown_menu_trigger(trigger, context));
+        .child({
+            if inspecting {
+                context.enter_tree(trigger_at);
+            }
+            super::render_dropdown_menu_trigger(trigger, context)
+        });
 
     let callback_runtime = runtime;
     let callback_binding = binding;
@@ -288,6 +302,7 @@ fn emit_select(
                 window_id,
                 event,
                 value: Some(EventValue::String(value)),
+                masked: false,
             },
         );
     }

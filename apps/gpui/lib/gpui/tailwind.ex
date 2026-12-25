@@ -105,10 +105,29 @@ defmodule GPUI.Tailwind do
     end
   end
 
+  # A table disappears when its owner exits, and the first caller is often short-lived
+  # (a test or stopping runtime), leaving concurrent callers with :ets.lookup badarg.
+  # Ownership lives in an unlinked hibernated process so the cache survives caller exits
+  # and does not retain old GPUI.Tailwind code across reloads.
   defp new_cache do
-    :ets.new(@cache_table, [:named_table, :set, :public, read_concurrency: true])
-  rescue
-    ArgumentError -> :ets.whereis(@cache_table)
+    caller = self()
+    ref = make_ref()
+
+    spawn(fn ->
+      created =
+        try do
+          :ets.new(@cache_table, [:named_table, :set, :public, read_concurrency: true])
+        rescue
+          ArgumentError -> nil
+        end
+
+      send(caller, {ref, :ready})
+      if created, do: Process.hibernate(Process, :sleep, [:infinity])
+    end)
+
+    receive do
+      {^ref, :ready} -> :ets.whereis(@cache_table)
+    end
   end
 
   defp normalize_class("relative", acc), do: put_style(acc, :position, :relative)

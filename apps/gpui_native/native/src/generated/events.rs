@@ -132,6 +132,7 @@ pub(crate) fn encode_input_event<'a>(
     window_id: u64,
     event: String,
     value: Option<EventValue>,
+    masked: bool,
 ) -> NifResult<Term<'a>> {
     let entries = vec![
         (atoms::type_atom(), kind.atom().to_term(env)), (atoms::window_id(), window_id
@@ -141,6 +142,11 @@ pub(crate) fn encode_input_event<'a>(
         None => entries,
         Some(value) => append_event_value(entries, env, value),
     };
+    let entries = if masked {
+        append_masked_flag(entries, env, masked)
+    } else {
+        entries
+    };
     encode_event_map(env, entries)
 }
 pub(crate) fn append_event_value<'a>(
@@ -149,6 +155,14 @@ pub(crate) fn append_event_value<'a>(
     value: EventValue,
 ) -> Vec<(Atom, Term<'a>)> {
     entries.push((atoms::value(), value.encode(env)));
+    entries
+}
+pub(crate) fn append_masked_flag<'a>(
+    mut entries: Vec<(Atom, Term<'a>)>,
+    env: Env<'a>,
+    masked: bool,
+) -> Vec<(Atom, Term<'a>)> {
+    entries.push((atoms::masked(), masked.encode(env)));
     entries
 }
 pub(crate) fn encode_named_event<'a>(

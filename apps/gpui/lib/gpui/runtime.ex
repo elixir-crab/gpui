@@ -26,7 +26,10 @@ defmodule GPUI.Runtime do
   use GenServer
   use GPUI.Display.FrameAPI
 
+  require Logger
+
   @call_timeout 5_000
+  @capture_timeout 30_000
   @event_history_limit 1_000
   @sync_retry_interval 50
 
@@ -44,12 +47,20 @@ defmodule GPUI.Runtime do
           session: pid(),
           display: pid(),
           display_module: module(),
+          headless?: boolean(),
           events: [map()],
           poll_interval: pos_integer() | nil,
           revision: non_neg_integer(),
           subscribers: %{pid() => reference()},
           unsynchronized?: boolean()
         }
+
+  @doc "Whether `GPUI_HEADLESS=1` or `config :gpui, headless: true` asks for headless windows."
+  @spec headless?() :: boolean()
+  def headless?,
+    do:
+      System.get_env("GPUI_HEADLESS") == "1" or
+        Application.get_env(:gpui, :headless, false) == true
 
   @doc "Starts a runtime linked to the caller."
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -145,12 +156,54 @@ defmodule GPUI.Runtime do
   @spec unsubscribe(GenServer.server()) :: :ok
   def unsubscribe(runtime), do: GenServer.call(runtime, :unsubscribe, @call_timeout)
 
+  @doc """
+  A window's layout in its last complete frame, from the display (see `GPUI.Inspector`):
+  a tree synchronized just now is in it once `await_frame/3` returns.
+  """
+  @spec inspect_layout(GenServer.server(), pos_integer()) :: {:ok, map()} | {:error, term()}
+  def inspect_layout(runtime, window_id),
+    do: GenServer.call(runtime, {:inspect_layout, window_id}, @call_timeout)
+
+  @doc false
+  # Draws a window the system asks no frames of (`c:GPUI.Display.draw_window/2`).
+  @spec draw_window(GenServer.server(), pos_integer()) :: :ok | {:error, term()}
+  def draw_window(runtime, window_id),
+    do: GenServer.call(runtime, {:draw_window, window_id}, @call_timeout)
+
+  @doc """
+  Injects a mouse, wheel, keyboard, focus, blur, or reveal input into a window through the
+  display's event pipeline (see `GPUI.Inspector`).
+  """
+  @spec inject_input(GenServer.server(), pos_integer(), map()) :: :ok | {:error, term()}
+  def inject_input(runtime, window_id, input)
+      when is_integer(window_id) and window_id > 0 and is_map(input),
+      do: GenServer.call(runtime, {:inject_input, window_id, input}, @call_timeout)
+
+  @doc """
+  A window's pixels as PNG, rendered by the display from the window's last frame (no
+  screen capture, so the window may be covered): `%{png:, width:, height:, scale:}` with
+  the size in pixels. `rect: {x, y, width, height}` (window points) crops the capture.
+  Displays without capture return `{:error, :unsupported}`.
+  """
+  @spec capture_window(GenServer.server(), pos_integer(), keyword()) ::
+          {:ok, %{png: binary(), width: pos_integer(), height: pos_integer(), scale: float()}}
+          | {:error, term()}
+  def capture_window(runtime, window_id, opts \\ [])
+      when is_integer(window_id) and window_id > 0 and is_list(opts),
+      do: GenServer.call(runtime, {:capture_window, window_id, opts}, @capture_timeout)
+
   @impl GenServer
   def init(opts) do
     app = Keyword.fetch!(opts, :app)
     identity = GPUI.Application.identity(app)
     display_module = Keyword.get(opts, :display, GPUI.Display.Native)
     display_opts = Keyword.get(opts, :display_opts, [])
+    headless? = Keyword.get_lazy(display_opts, :headless, &headless?/0) === true
+
+    display_opts =
+      if headless?,
+        do: Keyword.put_new(display_opts, :headless, true),
+        else: display_opts
 
     display_opts =
       if identity,
@@ -171,6 +224,7 @@ defmodule GPUI.Runtime do
         session: session,
         display: display,
         display_module: display_module,
+        headless?: headless?,
         events: [],
         poll_interval: poll_interval,
         revision: 0,
@@ -179,6 +233,7 @@ defmodule GPUI.Runtime do
       }
 
       schedule_poll(state)
+      GPUI.Inspector.Server.maybe_start(self(), app)
       {:ok, state}
     else
       {:error, reason} -> {:stop, reason}
@@ -201,6 +256,7 @@ defmodule GPUI.Runtime do
        identity: state.identity,
        session: state.session,
        display: state.display_module,
+       headless?: state.headless?,
        windows: length(windows),
        revision: state.revision,
        synchronized?: not state.unsynchronized?
@@ -281,7 +337,8 @@ defmodule GPUI.Runtime do
             {:reply, {:error, reason}, mark_unsynchronized(state)}
         end
 
-      {:error, reason} ->
+      {:error, reason} = error ->
+        log_update_failure(error)
         {:reply, {:error, reason}, state}
     end
   end
@@ -289,6 +346,7 @@ defmodule GPUI.Runtime do
   def handle_call({:send_view, window_id, message}, _from, state) do
     state.session
     |> GPUI.Session.send_view(window_id, message)
+    |> log_update_failure()
     |> synchronized_snapshot_reply(state)
   end
 
@@ -355,6 +413,45 @@ defmodule GPUI.Runtime do
         state.display,
         :await_frame_after,
         [window_id, generation, timeout],
+        from
+      )
+
+    {:noreply, state}
+  end
+
+  def handle_call({call, window_id}, from, state) when call in [:inspect_layout, :draw_window] do
+    :ok =
+      GPUI.Display.Support.reply_from_display(
+        state.display_module,
+        state.display,
+        call,
+        [window_id],
+        from
+      )
+
+    {:noreply, state}
+  end
+
+  def handle_call({:inject_input, window_id, input}, from, state) do
+    :ok =
+      GPUI.Display.Support.reply_from_display(
+        state.display_module,
+        state.display,
+        :inject_input,
+        [window_id, input],
+        from
+      )
+
+    {:noreply, state}
+  end
+
+  def handle_call({:capture_window, window_id, opts}, from, state) do
+    :ok =
+      GPUI.Display.Support.reply_from_display(
+        state.display_module,
+        state.display,
+        :capture_window,
+        [window_id, opts],
         from
       )
 
@@ -436,10 +533,45 @@ defmodule GPUI.Runtime do
 
   defp apply_display_events(state, events) do
     case GPUI.Session.dispatch_events(state.session, events) do
-      {:ok, handled, snapshot} -> synchronize_display_events(state, events, handled, snapshot)
-      {:error, reason} -> {:error, reason, state}
+      {:ok, handled, snapshot} ->
+        synchronize_display_events(state, events, handled, snapshot)
+
+      {:error, reason} = error ->
+        log_update_failure(error)
+        {:error, reason, state}
     end
   end
+
+  defp log_update_failure({:error, {:render_failed, reason, stacktrace}} = result) do
+    Logger.error(
+      "GPUI discarded a view update because rendering failed:\n" <>
+        Exception.format(:error, reason, stacktrace)
+    )
+
+    result
+  end
+
+  defp log_update_failure(
+         {:error, {:callback_failed, module, callback, reason, stacktrace}} = result
+       ) do
+    Logger.error(
+      "GPUI discarded a view update because #{inspect(module)}.#{callback} failed:\n" <>
+        Exception.format(:error, reason, stacktrace)
+    )
+
+    result
+  end
+
+  defp log_update_failure({:error, {:invalid_callback_return, module, callback, value}} = result) do
+    Logger.error(
+      "GPUI discarded a view update because #{inspect(module)}.#{callback} returned " <>
+        inspect(value, limit: 5, printable_limit: 200)
+    )
+
+    result
+  end
+
+  defp log_update_failure(result), do: result
 
   defp synchronize_display_events(state, [], handled, _snapshot),
     do: {:ok, handled, record_events(state, handled)}
@@ -464,6 +596,8 @@ defmodule GPUI.Runtime do
   defp record_events(state, []), do: state
 
   defp record_events(state, handled) do
+    for %{error: reason} <- handled, do: log_update_failure({:error, reason})
+
     events = handled |> Enum.reverse(state.events) |> Enum.take(@event_history_limit)
     %{state | events: events}
   end
