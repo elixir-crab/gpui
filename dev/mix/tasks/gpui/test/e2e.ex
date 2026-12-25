@@ -38,7 +38,8 @@ defmodule Mix.Tasks.Gpui.Test.E2e do
        apps/gpui_native/test/e2e/gpui/native/lifecycle_test.exs
        apps/gpui_native/test/e2e/gpui/native/tree_test.exs
        apps/gpui_native/test/e2e/gpui/native/virtual_list_test.exs
-     )}
+     )},
+    {"agent server", ~w(apps/gpui_dev/test/e2e)}
   ]
 
   @impl Mix.Task
@@ -74,8 +75,15 @@ defmodule Mix.Tasks.Gpui.Test.E2e do
 
   defp run_tests!([]) do
     case :os.type() do
-      {:unix, :darwin} -> run!("mix", test_command(["apps/gpui_native/test/e2e"]), macos_env())
-      {:unix, _name} -> run_linux_groups!()
+      {:unix, :darwin} ->
+        run!(
+          "mix",
+          test_command(["apps/gpui_native/test/e2e", "apps/gpui_dev/test/e2e"]),
+          macos_env()
+        )
+
+      {:unix, _name} ->
+        run_linux_groups!()
     end
   end
 
